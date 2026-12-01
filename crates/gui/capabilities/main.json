@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "The main window: scan events in, save dialog out",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:default",
+    "dialog:allow-save"
+  ]
+}

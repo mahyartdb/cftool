@@ -6,19 +6,33 @@ rust-version.workspace = true
 license.workspace = true
 description.workspace = true
 repository.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "cftool-gui"
+path = "src/main.rs"
 
 [dependencies]
 cftool-core = { workspace = true }
 cftool-warp = { workspace = true }
 cftool-cdn = { workspace = true }
-cftool = { workspace = true }
-gpui-kit = "0.9.1"
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-anyhow = { workspace = true }
 time = { workspace = true }
+tauri = { version = "2.13.0", features = [] }
+tauri-plugin-dialog = "2.9.0"
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dev-dependencies]
+# The G8 parity tests prove a GUI export is byte-identical to the CLI's.
+cftool = { workspace = true }
 
 [features]
-mock = ["cftool-core/mock", "cftool-warp/mock", "cftool/mock"]
+mock = ["cftool-core/mock", "cftool-warp/mock"]
+# Serves the bundled frontend instead of the dev server. `tauri build` turns
+# this on itself; a plain `cargo build --release` must do it explicitly.
+custom-protocol = ["tauri/custom-protocol"]
