@@ -5,6 +5,11 @@
 *.exp
 *.lib
 
+# GUI frontend (Tauri)
+crates/gui/ui/node_modules/
+crates/gui/ui/dist/
+crates/gui/gen/
+
 # Local credentials and configuration
 identity.json
 cftool.toml

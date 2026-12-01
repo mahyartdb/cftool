@@ -50,6 +50,16 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux webview libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/gui/ui/package-lock.json
+      - name: Build GUI frontend
+        run: npm ci --prefix crates/gui/ui && npm run build --prefix crates/gui/ui
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
@@ -64,14 +74,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Linux GUI link libraries
+      - name: Install Linux webview libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libxcb1-dev libfreetype-dev libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/gui/ui/package-lock.json
+      - name: Build GUI frontend
+        run: npm ci --prefix crates/gui/ui && npm run build --prefix crates/gui/ui
       - name: Unit and integration tests
         run: cargo nextest run --workspace --all-features --locked
       - name: Doctests
@@ -88,7 +105,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install Linux webview libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/gui/ui/package-lock.json
+      - name: Build GUI frontend
+        run: npm ci --prefix crates/gui/ui && npm run build --prefix crates/gui/ui
       - run: cargo doc --workspace --no-deps --all-features --locked
 
   msrv:
@@ -101,6 +127,15 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@766a42937d994bd78bb4591385445c188ccb3f09 # 1.97 (branch head == 1.97.1)
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux webview libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/gui/ui/package-lock.json
+      - name: Build GUI frontend
+        run: npm ci --prefix crates/gui/ui && npm run build --prefix crates/gui/ui
       - run: cargo check --workspace --all-targets --all-features --locked
 
   deny:
@@ -121,8 +156,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Linux GUI link libraries
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libxcb1-dev libfreetype-dev libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Install Linux webview libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: llvm-tools-preview
@@ -130,6 +165,13 @@ jobs:
         with:
           tool: cargo-llvm-cov,nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/gui/ui/package-lock.json
+      - name: Build GUI frontend
+        run: npm ci --prefix crates/gui/ui && npm run build --prefix crates/gui/ui
       - name: Generate lcov report
         run: cargo llvm-cov nextest --workspace --all-features --locked --lcov --output-path lcov.info
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

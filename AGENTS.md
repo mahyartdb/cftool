@@ -105,8 +105,10 @@ Release workflow. Do not toggle it off for routine releases.
 ### Publish order and rules
 
 - The `crates` job publishes in dependency order:
-  `cftool-core` → `cftool-warp` → `cftool-cdn` → `cftool` → `cftool-gui`,
+  `cftool-core` → `cftool-warp` → `cftool-cdn` → `cftool`,
   retrying until each new version is indexed before publishing its dependents.
+  `cftool-gui` is **not published**: it is a Tauri binary, not a library, and
+  packaging it would require the built frontend embedded at package time.
 - Publishing checks out the verified `main` commit, not the tag: a tag can
   predate metadata/manifest fixes and packaging from it would omit required
   fields (e.g. `description`). The `verify` job still rejects any tag whose

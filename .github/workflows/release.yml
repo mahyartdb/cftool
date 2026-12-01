@@ -99,17 +99,24 @@ jobs:
         with:
           ref: ${{ needs.verify.outputs.tag }}
           persist-credentials: false
-      - name: Install Linux GUI link libraries
+      - name: Install Linux webview libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libxcb1-dev libfreetype-dev libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/gui/ui/package-lock.json
+      - name: Build GUI frontend
+        run: npm ci --prefix crates/gui/ui && npm run build --prefix crates/gui/ui
       - name: Build release binaries
-        run: cargo build --release --locked --target ${{ matrix.target }} -p cftool -p cftool-gui
+        run: cargo build --release --locked --target ${{ matrix.target }} -p cftool -p cftool-gui --features cftool-gui/custom-protocol
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |
@@ -187,8 +194,9 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-      - name: Install Linux GUI link libraries
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libxcb1-dev libfreetype-dev libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Install Linux webview libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Publish crates in dependency order
         env:
@@ -244,4 +252,3 @@ jobs:
           publish cftool-warp
           publish cftool-cdn
           publish cftool
-          publish cftool-gui
