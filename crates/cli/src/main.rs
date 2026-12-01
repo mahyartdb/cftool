@@ -5,19 +5,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cftool_cli::{
-    config_path, config_template, exit_code, export_csv, export_json, load_config, parse_option,
+    build_cli, config_path, config_template, exit_code, export_csv, export_json, load_config,
+    options_from_matches, parse_option,
 };
 use cftool_core::error::ScanError;
 use cftool_core::events::{EventSink, RESULT_LANE_CAPACITY, ScanEvent};
 use cftool_core::module::{ModuleRegistry, ScannerModule};
-use cftool_core::options::{ModuleOptions, OptionDefault, OptionKind, OptionsSpec, SubcommandSpec};
+use cftool_core::options::{ModuleOptions, OptionValue, OptionsSpec, SubcommandSpec};
 use cftool_core::probe::{Probe, ProbeSource};
 use cftool_core::result::ModuleId;
 use cftool_core::result::{CellValue, ColumnSpec, FindingRow};
 use cftool_core::runner::{ProbeRunner, ProbeRunnerConfig};
-use clap::{Arg, ArgAction, ArgMatches, Command};
+use clap::ArgMatches;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
+
+fn leak(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
 
 struct ModuleSource {
     module: Arc<dyn ScannerModule>,
@@ -29,185 +34,6 @@ impl ProbeSource for ModuleSource {
         self.module.probe(&self.opts)
     }
 }
-
-fn leak(text: String) -> &'static str {
-    Box::leak(text.into_boxed_str())
-}
-
-fn add_option_args(command: Command, entries: &[cftool_core::options::OptionSpec]) -> Command {
-    let mut command = command;
-    for spec in entries {
-        let mut arg = Arg::new(spec.key)
-            .long(spec.key)
-            .help(spec.help)
-            .required(false);
-        arg = match spec.kind {
-            OptionKind::Bool => arg.action(ArgAction::SetTrue),
-            OptionKind::Number { .. } => arg.value_parser(clap::value_parser!(f64)),
-            OptionKind::Enum { variants } => arg.value_parser(
-                clap::builder::PossibleValuesParser::new(variants.iter().copied()),
-            ),
-            OptionKind::Text | OptionKind::List => arg.action(ArgAction::Set),
-        };
-        command = command.arg(arg);
-    }
-    command
-}
-
-fn add_subcommand_paths(mut group: Command, specs: &[SubcommandSpec]) -> Command {
-    for spec in specs {
-        let parts: Vec<&str> = spec.name.split_whitespace().collect();
-        group = add_path(group, &parts, spec);
-    }
-    group
-}
-
-fn add_path(mut group: Command, parts: &[&str], spec: &SubcommandSpec) -> Command {
-    if parts.is_empty() {
-        return group;
-    }
-    let name = parts[0];
-    let existing = group
-        .get_subcommands()
-        .find(|candidate| candidate.get_name() == name)
-        .cloned();
-    let child = existing.unwrap_or_else(|| Command::new(leak(name.to_string())));
-    let child = if parts.len() == 1 {
-        child.about(spec.description)
-    } else {
-        child
-    };
-    let child = add_path(child, &parts[1..], spec);
-    let child = if parts.len() == 1 {
-        add_option_args(child, spec.args)
-    } else {
-        child
-    };
-    if group
-        .get_subcommands()
-        .any(|candidate| candidate.get_name() == name)
-    {
-        let slot = group
-            .get_subcommands_mut()
-            .find(|candidate| candidate.get_name() == name)
-            .expect("subcommand present");
-        *slot = child;
-    } else {
-        group = group.subcommand(child);
-    }
-    group
-}
-
-fn build_cli(registry: &ModuleRegistry) -> Command {
-    let mut command = Command::new("cftool")
-        .version(env!("CARGO_PKG_VERSION"))
-        .about("Modular Cloudflare scanning toolkit")
-        .arg(
-            Arg::new("config")
-                .long("config")
-                .value_name("PATH")
-                .global(true),
-        )
-        .arg(
-            Arg::new("json")
-                .long("json")
-                .action(ArgAction::SetTrue)
-                .global(true),
-        )
-        .arg(Arg::new("csv").long("csv").value_name("PATH").global(true))
-        .arg(
-            Arg::new("show-filtered")
-                .long("show-filtered")
-                .action(ArgAction::SetTrue)
-                .global(true),
-        )
-        .arg(
-            Arg::new("quiet")
-                .long("quiet")
-                .action(ArgAction::SetTrue)
-                .global(true),
-        )
-        .arg(
-            Arg::new("verbose")
-                .long("verbose")
-                .action(ArgAction::SetTrue)
-                .global(true),
-        )
-        .arg(
-            Arg::new("timeout")
-                .long("timeout")
-                .value_name("SECONDS")
-                .value_parser(clap::value_parser!(u64))
-                .global(true),
-        );
-
-    #[cfg(feature = "mock")]
-    {
-        command = command.arg(
-            Arg::new("mock")
-                .long("mock")
-                .value_name("SCRIPT")
-                .value_name("PATH")
-                .global(true),
-        );
-    }
-
-    command = command.subcommand(Command::new("modules").about("List registered modules"));
-    command = command.subcommand(
-        Command::new("config")
-            .about("Configuration helpers")
-            .subcommand(Command::new("init").about("Write a config template"))
-            .subcommand(Command::new("path").about("Print the config path")),
-    );
-    command = command.subcommand(
-        Command::new("ranges")
-            .about("Range helpers")
-            .subcommand(Command::new("refresh").about("Use the compiled Cloudflare snapshot")),
-    );
-
-    for module in registry.iter() {
-        let meta = module.meta();
-        let id = meta.id.0.clone();
-        let scan_name = meta
-            .cli_name
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{id}-scan"));
-        command = command.subcommand(add_option_args(
-            Command::new(leak(scan_name)).about(meta.description),
-            module.options_spec().entries,
-        ));
-        let ops = add_subcommand_paths(
-            Command::new(leak(id.clone())).about(format!("{id} commands")),
-            module.subcommands(),
-        );
-        command = command.subcommand(ops);
-    }
-    command
-}
-
-fn options_from_matches(spec: &OptionsSpec, matches: &ArgMatches) -> ModuleOptions {
-    let mut options = ModuleOptions::default();
-    for entry in spec.entries {
-        if let OptionDefault::Static(value) = &entry.default {
-            options.set(entry.key, value.clone());
-        }
-        let value = match entry.kind {
-            OptionKind::Bool => matches
-                .get_one::<bool>(entry.key)
-                .copied()
-                .map(OptionValue::Bool),
-            _ => matches
-                .get_one::<String>(entry.key)
-                .and_then(|text| parse_option(&entry.kind, text).ok()),
-        };
-        if let Some(value) = value {
-            options.set(entry.key, value);
-        }
-    }
-    options
-}
-
-use cftool_core::options::OptionValue;
 
 fn cell_text(value: &CellValue) -> String {
     match value {
@@ -624,9 +450,9 @@ async fn main() {
             _ => 2,
         },
         Some((name, sub)) => {
-            if let Some((id, _spec)) = find_ops(&registry, name, sub) {
+            if let Some((id, spec, leaf)) = find_ops(&registry, name, sub) {
                 let module = registry.get(&id).expect("module present");
-                let options = options_from_matches(module.options_spec(), sub);
+                let options = options_from_matches(&OptionsSpec { entries: spec.args }, leaf);
                 let cancel = CancellationToken::new();
                 let command_name = op_command_name(module, sub);
                 match module
@@ -654,12 +480,19 @@ async fn main() {
 fn find_ops<'a>(
     registry: &'a ModuleRegistry,
     name: &str,
-    _matches: &ArgMatches,
-) -> Option<(ModuleId, &'a dyn ScannerModule)> {
-    registry
+    matches: &'a ArgMatches,
+) -> Option<(ModuleId, &'a SubcommandSpec, &'a ArgMatches)> {
+    let module = registry.iter().find(|module| module.meta().id.0 == name)?;
+    let joined = op_command_name(module, matches);
+    let spec = module
+        .subcommands()
         .iter()
-        .find(|module| module.meta().id.0 == name)
-        .map(|module| (module.meta().id.clone(), module))
+        .find(|spec| spec.name == joined)?;
+    let mut leaf = matches;
+    while let Some((_, sub)) = leaf.subcommand() {
+        leaf = sub;
+    }
+    Some((module.meta().id.clone(), spec, leaf))
 }
 
 fn op_command_name(module: &dyn ScannerModule, matches: &ArgMatches) -> String {

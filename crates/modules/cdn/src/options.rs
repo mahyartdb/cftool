@@ -18,6 +18,15 @@ pub fn mode_name(m: CdnMode) -> &'static str {
     }
 }
 
+/// The value [`CdnOptions::try_from_options`] falls back to for `key` when the
+/// user leaves it unset. Frontends show this as an option's default.
+pub fn resolved_default(key: &str) -> Option<&'static str> {
+    match key {
+        "mode" => Some("tcp"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CdnOptions {
     pub mode: CdnMode,

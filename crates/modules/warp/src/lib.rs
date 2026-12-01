@@ -18,10 +18,12 @@ use cftool_core::target::TargetPlan;
 use tokio_util::sync::CancellationToken;
 
 pub use finding::WarpFinding;
-pub use identity::{Identity, WarpError, delete_identity, parse_wgcf};
+pub use identity::{
+    Identity, WarpError, delete_identity, load_identity, parse_wgcf, store_from_fields,
+};
 pub use options::{
     COLUMNS, IDENTITY_DIALOG, IDENTITY_SUBCOMMANDS, NoisePreset, OPTIONS_SPEC, PINNED_PORT,
-    PORTS_FULL, PORTS_STANDARD, PoolMode, PortMode, WarpOptions,
+    PORTS_FULL, PORTS_STANDARD, PoolMode, PortMode, WarpOptions, resolved_default,
 };
 pub use plan::{Lcg, build_plan, default_plan_for_test, lcg_walk24, ports_for};
 pub use probe::{WarpProbe, classify_response, decode_key, derive_wire_index};
@@ -32,11 +34,20 @@ pub use registration::{
 
 static DIALOGS: &[cftool_core::options::DialogSpec] = &[IDENTITY_DIALOG];
 
-static ACTIONS: &[ActionSpec] = &[ActionSpec {
-    id: "identity",
-    label: "Identity…",
-    kind: ActionKind::OpenDialog { dialog: "identity" },
-}];
+static ACTIONS: &[ActionSpec] = &[
+    ActionSpec {
+        id: "identity",
+        label: "Identity…",
+        kind: ActionKind::OpenDialog { dialog: "identity" },
+    },
+    ActionSpec {
+        id: "register",
+        label: "Register identity",
+        kind: ActionKind::RunCommand {
+            command: "identity register",
+        },
+    },
+];
 
 #[derive(Debug, Default)]
 pub struct WarpModule;
@@ -108,6 +119,20 @@ impl ScannerModule for WarpModule {
                         .map_err(|e| ScanError::InvalidPlan(e.to_string()))?;
                     Ok(())
                 }
+                "identity save" => {
+                    let field = |key: &str| match args.get(key) {
+                        Some(cftool_core::options::OptionValue::Text(value)) => value.clone(),
+                        _ => String::new(),
+                    };
+                    identity::store_from_fields(
+                        &field("private_key"),
+                        &field("peer_public_key"),
+                        &field("endpoint"),
+                        &field("reserved"),
+                    )
+                    .map_err(|e| ScanError::InvalidPlan(e.to_string()))?;
+                    Ok(())
+                }
                 "identity show" => {
                     identity::load_identity()?;
                     Ok(())
@@ -145,7 +170,7 @@ impl ScannerModule for WarpModule {
         };
         let options = WarpOptions::try_from_options(opts).unwrap_or_default();
         Arc::new(WarpProbe::new(
-            identity,
+            &identity,
             options.noise,
             std::time::Duration::from_millis(options.timeout_per_probe_ms),
         ))

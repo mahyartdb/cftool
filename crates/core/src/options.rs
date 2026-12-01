@@ -23,7 +23,7 @@ pub enum OptionValue {
 }
 
 /// One module instance's option values, keyed by [`OptionSpec::key`].
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModuleOptions {
     pub values: BTreeMap<String, OptionValue>,
 }
@@ -74,6 +74,8 @@ pub enum OptionKind {
         variants: &'static [&'static str],
     },
     Text,
+    /// A credential: frontends mask it and never echo it to output or logs.
+    Secret,
     List,
 }
 
@@ -113,7 +115,16 @@ pub struct DialogSpec {
 /// What an action does when invoked.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ActionKind {
-    OpenDialog { dialog: &'static str },
+    OpenDialog {
+        dialog: &'static str,
+    },
+    /// Runs `run_command(command, …)` with the module's current scan options.
+    ///
+    /// Long-running commands honour the shared cancel token; the frontend
+    /// disables the action while anything is in flight.
+    RunCommand {
+        command: &'static str,
+    },
 }
 
 /// A frontend-agnostic action (menu item, button, palette entry).

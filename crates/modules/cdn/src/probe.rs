@@ -87,9 +87,13 @@ impl Probe for CdnProbe {
                 return cancelled(1, 0, Vec::new());
             }
 
+            // One client serves the warm-up and every try: building one loads the
+            // TLS root store, which is wasted when repeated per try.
+            let client = if http { pinned_client(addr).ok() } else { None };
+
             // Warm-up is excluded from the attempt record and its failure ignored.
             if http {
-                if let Ok(client) = pinned_client(addr) {
+                if let Some(client) = &client {
                     let warmup = client.head(SPEED_URL).header("Connection", "close").send();
                     tokio::select! {
                         _ = budget.cancel.cancelled() => return cancelled(0, 0, Vec::new()),
@@ -119,7 +123,7 @@ impl Probe for CdnProbe {
                 let begin = Instant::now();
 
                 if http {
-                    let Ok(client) = pinned_client(addr) else {
+                    let Some(client) = &client else {
                         saw_connect_error = true;
                         continue;
                     };

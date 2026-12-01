@@ -24,15 +24,17 @@ const INDEX: u32 = 1;
 const LIGHT_NOISE_DELAY: Duration = Duration::from_millis(2);
 
 pub struct WarpProbe {
-    pub identity: Identity,
+    pub private_key: Option<[u8; 32]>,
+    pub peer_public_key: Option<[u8; 32]>,
     pub noise: NoisePreset,
     pub timeout_per_probe: Duration,
 }
 
 impl WarpProbe {
-    pub fn new(identity: Identity, noise: NoisePreset, timeout_per_probe: Duration) -> Self {
+    pub fn new(identity: &Identity, noise: NoisePreset, timeout_per_probe: Duration) -> Self {
         Self {
-            identity,
+            private_key: decode_key(&identity.private_key),
+            peer_public_key: decode_key(&identity.peer_public_key),
             noise,
             timeout_per_probe,
         }
@@ -112,10 +114,8 @@ impl Probe for WarpProbe {
                 return dead_outcome(target, started_at, DeadReason::Cancelled);
             }
 
-            let (Some(private_key), Some(public_key)) = (
-                decode_key(&self.identity.private_key),
-                decode_key(&self.identity.peer_public_key),
-            ) else {
+            let (Some(private_key), Some(public_key)) = (self.private_key, self.peer_public_key)
+            else {
                 return dead_outcome(target, started_at, DeadReason::Internal);
             };
 

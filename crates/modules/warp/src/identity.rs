@@ -180,6 +180,49 @@ pub fn import_wgcf_file(path: impl AsRef<Path>) -> Result<Identity, WarpError> {
     Ok(identity)
 }
 
+/// Validate identity fields as entered (base64 keys, `host:port`, reserved
+/// bytes) and store them. This is the GUI dialog's confirm path: the fields
+/// carry the key material directly, so there is no WGCF file to parse.
+pub fn store_from_fields(
+    private_key: &str,
+    peer_public_key: &str,
+    endpoint: &str,
+    reserved: &str,
+) -> Result<Identity, WarpError> {
+    let private_key = private_key.trim();
+    let peer_public_key = peer_public_key.trim();
+    let endpoint = endpoint.trim();
+    if private_key.is_empty() || peer_public_key.is_empty() || endpoint.is_empty() {
+        return Err(WarpError::Import {
+            field: if private_key.is_empty() {
+                "PrivateKey".into()
+            } else if peer_public_key.is_empty() {
+                "PublicKey".into()
+            } else {
+                "Endpoint".into()
+            },
+            reason: "must not be empty".into(),
+        });
+    }
+    decode_b64_32(private_key, "PrivateKey")?;
+    decode_b64_32(peer_public_key, "PublicKey")?;
+    if !endpoint.contains(':') {
+        return Err(WarpError::Import {
+            field: "Endpoint".into(),
+            reason: "expected host:port".into(),
+        });
+    }
+    let reserved = parse_reserved(reserved)?;
+    let identity = Identity {
+        private_key: private_key.to_string(),
+        peer_public_key: peer_public_key.to_string(),
+        endpoint: endpoint.to_string(),
+        reserved,
+    };
+    store_identity(&identity).map_err(|e| WarpError::Invalid(e.to_string()))?;
+    Ok(identity)
+}
+
 /// Deterministic identity for mocked tests.
 #[cfg(feature = "mock")]
 pub fn scripted_identity() -> Identity {

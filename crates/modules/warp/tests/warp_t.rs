@@ -209,3 +209,88 @@ fn t9_key_helpers() {
     );
     assert_eq!(decode_key("!!!"), None);
 }
+
+/// The GUI builds its identity dialog purely from the declaration. That only
+/// works if the dialog's confirm command is one the module actually runs, and
+/// accepts the dialog's fields rather than some other argument.
+#[test]
+fn t9_dialog_confirm_command_matches_its_fields() {
+    let dialog = &cftool_warp::IDENTITY_DIALOG;
+    let commands: Vec<&str> = cftool_warp::IDENTITY_SUBCOMMANDS
+        .iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert!(
+        commands.contains(&dialog.confirm_command),
+        "dialog confirms with {:?}, but the module only declares {commands:?}",
+        dialog.confirm_command
+    );
+
+    let args: Vec<&str> = cftool_warp::IDENTITY_SUBCOMMANDS
+        .iter()
+        .find(|spec| spec.name == dialog.confirm_command)
+        .expect("confirm command declared")
+        .args
+        .iter()
+        .map(|spec| spec.key)
+        .collect();
+    let fields: Vec<&str> = dialog.fields.iter().map(|spec| spec.key).collect();
+    assert_eq!(
+        args, fields,
+        "the confirm command must take exactly the dialog's fields"
+    );
+
+    assert!(
+        dialog
+            .fields
+            .iter()
+            .any(|f| f.key == "private_key" && f.kind == cftool_core::options::OptionKind::Secret),
+        "the private key must be declared Secret so frontends mask it"
+    );
+}
+
+#[test]
+fn t9_register_is_a_declared_action() {
+    use cftool_core::module::ScannerModule;
+    use cftool_core::options::ActionKind;
+    let actions = cftool_warp::WarpModule::new().meta().actions;
+    assert!(
+        actions.iter().any(|a| matches!(
+            a.kind,
+            ActionKind::RunCommand {
+                command: "identity register"
+            }
+        )),
+        "the GUI draws its Register button from this action"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a.kind, ActionKind::OpenDialog { dialog: "identity" }))
+    );
+}
+
+/// The GUI dialog's confirm path. Only rejections are exercised here: the
+/// accept path would write a real identity into the user's config directory.
+#[test]
+fn t9_store_from_fields_rejects_bad_input() {
+    let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let cases: [(&str, &str, &str, &str, &str); 4] = [
+        ("", key, "162.159.192.1:2408", "0,0,0", "PrivateKey"),
+        (
+            "not-base64!",
+            key,
+            "162.159.192.1:2408",
+            "0,0,0",
+            "PrivateKey",
+        ),
+        (key, key, "no-port", "0,0,0", "Endpoint"),
+        (key, key, "162.159.192.1:2408", "1,2", "Reserved"),
+    ];
+    for (private, public, endpoint, reserved, field) in cases {
+        match cftool_warp::store_from_fields(private, public, endpoint, reserved) {
+            Err(WarpError::Import { field: got, .. }) => assert_eq!(got, field),
+            other => panic!("expected an Import error for {field}, got {other:?}"),
+        }
+    }
+}

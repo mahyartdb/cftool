@@ -7,10 +7,202 @@
 use std::path::{Path, PathBuf};
 
 use cftool_core::error::ScanError;
-use cftool_core::options::{OptionKind, OptionValue};
+use cftool_core::module::ModuleRegistry;
+use cftool_core::options::{ModuleOptions, OptionDefault, OptionKind, OptionValue, OptionsSpec};
 use cftool_core::output::{OutputError, write_csv, write_json};
 use cftool_core::result::{ColumnSpec, FindingRow, ScanSummary};
+use clap::{Arg, ArgAction, ArgMatches, Command, builder::PossibleValuesParser};
 
+fn leak(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+fn add_option_args(command: Command, entries: &[cftool_core::options::OptionSpec]) -> Command {
+    let mut command = command;
+    for spec in entries {
+        let mut arg = Arg::new(spec.key)
+            .long(spec.key)
+            .help(spec.help)
+            .required(false);
+        arg = match spec.kind {
+            OptionKind::Bool => arg.action(ArgAction::SetTrue),
+            OptionKind::Number { .. } => arg.value_parser(clap::value_parser!(f64)),
+            OptionKind::Enum { variants } => {
+                arg.value_parser(PossibleValuesParser::new(variants.iter().copied()))
+            }
+            OptionKind::Text | OptionKind::Secret | OptionKind::List => arg.action(ArgAction::Set),
+        };
+        command = command.arg(arg);
+    }
+    command
+}
+
+fn add_subcommand_paths(
+    mut group: Command,
+    specs: &[cftool_core::options::SubcommandSpec],
+) -> Command {
+    for spec in specs {
+        let parts: Vec<&str> = spec.name.split_whitespace().collect();
+        group = add_path(group, &parts, spec);
+    }
+    group
+}
+
+fn add_path(
+    mut group: Command,
+    parts: &[&str],
+    spec: &cftool_core::options::SubcommandSpec,
+) -> Command {
+    if parts.is_empty() {
+        return group;
+    }
+    let name = parts[0];
+    let existing = group
+        .get_subcommands()
+        .find(|candidate| candidate.get_name() == name)
+        .cloned();
+    let child = existing.unwrap_or_else(|| Command::new(leak(name.to_string())));
+    let child = if parts.len() == 1 {
+        child.about(spec.description)
+    } else {
+        child
+    };
+    let child = add_path(child, &parts[1..], spec);
+    let child = if parts.len() == 1 {
+        add_option_args(child, spec.args)
+    } else {
+        child
+    };
+    if group
+        .get_subcommands()
+        .any(|candidate| candidate.get_name() == name)
+    {
+        let slot = group
+            .get_subcommands_mut()
+            .find(|candidate| candidate.get_name() == name)
+            .expect("subcommand present");
+        *slot = child;
+    } else {
+        group = group.subcommand(child);
+    }
+    group
+}
+
+/// Build the top-level `cftool` command from the registered modules.
+pub fn build_cli(registry: &ModuleRegistry) -> Command {
+    let mut command = Command::new("cftool")
+        .version(env!("CARGO_PKG_VERSION"))
+        .about("Modular Cloudflare scanning toolkit")
+        .arg(
+            Arg::new("config")
+                .long("config")
+                .value_name("PATH")
+                .global(true),
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .global(true),
+        )
+        .arg(Arg::new("csv").long("csv").value_name("PATH").global(true))
+        .arg(
+            Arg::new("show-filtered")
+                .long("show-filtered")
+                .action(ArgAction::SetTrue)
+                .global(true),
+        )
+        .arg(
+            Arg::new("quiet")
+                .long("quiet")
+                .action(ArgAction::SetTrue)
+                .global(true),
+        )
+        .arg(
+            Arg::new("verbose")
+                .long("verbose")
+                .action(ArgAction::SetTrue)
+                .global(true),
+        )
+        .arg(
+            Arg::new("timeout")
+                .long("timeout")
+                .value_name("SECONDS")
+                .value_parser(clap::value_parser!(u64))
+                .global(true),
+        );
+
+    #[cfg(feature = "mock")]
+    {
+        command = command.arg(
+            Arg::new("mock")
+                .long("mock")
+                .value_name("SCRIPT")
+                .value_name("PATH")
+                .global(true),
+        );
+    }
+
+    command = command.subcommand(Command::new("modules").about("List registered modules"));
+    command = command.subcommand(
+        Command::new("config")
+            .about("Configuration helpers")
+            .subcommand(Command::new("init").about("Write a config template"))
+            .subcommand(Command::new("path").about("Print the config path")),
+    );
+    command = command.subcommand(
+        Command::new("ranges")
+            .about("Range helpers")
+            .subcommand(Command::new("refresh").about("Use the compiled Cloudflare snapshot")),
+    );
+
+    for module in registry.iter() {
+        let meta = module.meta();
+        let id = meta.id.0.clone();
+        let scan_name = meta
+            .cli_name
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{id}-scan"));
+        command = command.subcommand(add_option_args(
+            Command::new(leak(scan_name)).about(meta.description),
+            module.options_spec().entries,
+        ));
+        let ops = add_subcommand_paths(
+            Command::new(leak(id.clone())).about(format!("{id} commands")),
+            module.subcommands(),
+        );
+        command = command.subcommand(ops);
+    }
+    command
+}
+
+/// Options for one subcommand: static defaults overlaid with the flags the
+/// user actually passed.
+pub fn options_from_matches(spec: &OptionsSpec, matches: &ArgMatches) -> ModuleOptions {
+    let mut options = ModuleOptions::default();
+    for entry in spec.entries {
+        if let OptionDefault::Static(value) = &entry.default {
+            options.set(entry.key, value.clone());
+        }
+        let value = match entry.kind {
+            OptionKind::Bool => matches
+                .get_one::<bool>(entry.key)
+                .copied()
+                .map(OptionValue::Bool),
+            OptionKind::Number { .. } => matches
+                .get_one::<f64>(entry.key)
+                .copied()
+                .map(OptionValue::Number),
+            _ => matches
+                .get_one::<String>(entry.key)
+                .and_then(|text| parse_option(&entry.kind, text).ok()),
+        };
+        if let Some(value) = value {
+            options.set(entry.key, value);
+        }
+    }
+    options
+}
 /// Write `rows` as CSV using `columns`.
 pub fn export_csv(
     columns: &[ColumnSpec],
@@ -157,7 +349,7 @@ pub fn parse_option(kind: &OptionKind, text: &str) -> Result<OptionValue, ScanEr
                 })
             }
         }
-        OptionKind::Text => Ok(OptionValue::Text(text.to_owned())),
+        OptionKind::Text | OptionKind::Secret => Ok(OptionValue::Text(text.to_owned())),
         OptionKind::List => Ok(OptionValue::List(
             text.split(',').map(|item| item.trim().to_owned()).collect(),
         )),

@@ -78,6 +78,17 @@ pub fn noise_overhead_ms(preset: NoisePreset) -> u64 {
     }
 }
 
+/// The value [`WarpOptions::try_from_options`] falls back to for `key` when
+/// the user leaves it unset. Frontends show this as an option's default.
+pub fn resolved_default(key: &str) -> Option<&'static str> {
+    match key {
+        "pool" => Some("default"),
+        "port-mode" => Some("pinned"),
+        "noise" => Some("light"),
+        _ => None,
+    }
+}
+
 /// WARP scan options after validation.
 #[derive(Clone, Debug, Default)]
 pub struct WarpOptions {
@@ -111,7 +122,7 @@ impl WarpOptions {
     /// Reads the option set, applying module defaults and rejecting wrongly typed or
     /// out-of-range values.
     pub fn try_from_options(opts: &ModuleOptions) -> Result<Self, ScanError> {
-        let mut pool = match get_text(opts, "pool", "default")?.as_str() {
+        let mut pool = match get_text(opts, "pool", resolved_default("pool").unwrap())?.as_str() {
             "default" => PoolMode::Default,
             "classic" => PoolMode::Classic,
             "custom" => PoolMode::Custom,
@@ -135,22 +146,23 @@ impl WarpOptions {
         let sample_per_subnet = get_whole(opts, "sample-per-subnet", 256, 1, Some(256))? as u16;
         let v6_samples = get_whole(opts, "v6-samples", 256, 1, Some(65_535))? as u16;
         let enable_v6 = get_bool(opts, "enable-v6", false)?;
-        let port_mode = match get_text(opts, "port-mode", "pinned")?.as_str() {
-            "pinned" => PortMode::Pinned,
-            "standard" => PortMode::Standard,
-            "full" => PortMode::Full,
-            other => {
-                return Err(invalid(
-                    "port-mode",
-                    format!("unknown port mode {other:?}; expected pinned, standard or full"),
-                ));
-            }
-        };
+        let port_mode =
+            match get_text(opts, "port-mode", resolved_default("port-mode").unwrap())?.as_str() {
+                "pinned" => PortMode::Pinned,
+                "standard" => PortMode::Standard,
+                "full" => PortMode::Full,
+                other => {
+                    return Err(invalid(
+                        "port-mode",
+                        format!("unknown port mode {other:?}; expected pinned, standard or full"),
+                    ));
+                }
+            };
         let timeout_per_probe_ms = get_whole(opts, "timeout-per-probe", 1_500, 200, Some(5_000))?;
         let concurrency = get_whole(opts, "concurrency", 512, 1, Some(4_096))? as usize;
         let max_rtt_ms = get_whole(opts, "max-rtt", 400, 1, None)?;
         let results = get_whole(opts, "results", 8, 1, None)? as usize;
-        let noise = match get_text(opts, "noise", "light")?.as_str() {
+        let noise = match get_text(opts, "noise", resolved_default("noise").unwrap())?.as_str() {
             "off" => NoisePreset::Off,
             "light" => NoisePreset::Light,
             "heavy" => NoisePreset::Heavy,
@@ -414,6 +426,11 @@ pub static IDENTITY_SUBCOMMANDS: &[SubcommandSpec] = &[
         }],
     },
     SubcommandSpec {
+        name: "identity save",
+        description: "Store an identity from its keys (no WGCF file needed)",
+        args: IDENTITY_DIALOG.fields,
+    },
+    SubcommandSpec {
         name: "identity show",
         description: "Show the stored identity (private key masked)",
         args: &[],
@@ -427,7 +444,7 @@ pub static IDENTITY_DIALOG: DialogSpec = DialogSpec {
     fields: &[
         OptionSpec {
             key: "private_key",
-            kind: OptionKind::Text,
+            kind: OptionKind::Secret,
             default: OptionDefault::ModuleResolved,
             help: "WARP private key.",
         },
@@ -450,5 +467,5 @@ pub static IDENTITY_DIALOG: DialogSpec = DialogSpec {
             help: "Reserved bytes, comma separated.",
         },
     ],
-    confirm_command: "identity import",
+    confirm_command: "identity save",
 };
