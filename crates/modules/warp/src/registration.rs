@@ -63,10 +63,84 @@ struct RespConfig {
     client_id: String,
 }
 
+/// The endpoint in a registration response.
+///
+/// Cloudflare sent a plain `host:port` string until late 2026, when it became
+/// an object with per-family addresses, a `host:port`, and the port list.
+/// Both shapes decode: the string form is kept so a server-side rollback
+/// cannot break registration, and `host` is the field wgcf also reads.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RespEndpoint {
+    HostPort(String),
+    Detailed { host: String },
+}
+
 #[derive(Deserialize)]
 struct RespPeer {
     public_key: String,
+    endpoint: RespEndpoint,
+}
+
+/// The identity parts a registration response carries, plus the raw
+/// `client_id` the reserved bytes come from.
+struct ParsedRegistration {
+    peer_public_key: String,
     endpoint: String,
+    reserved: [u8; 3],
+}
+
+/// Decodes a registration response body. Pure, so tests pin the live wire
+/// shape without any HTTP.
+fn parse_registration_body(body: &str) -> Result<ParsedRegistration, ScanError> {
+    let parsed: Resp = serde_json::from_str(body)
+        .map_err(|e| ScanError::Internal(format!("parse registration response: {e}")))?;
+
+    let peer =
+        parsed.config.peers.first().ok_or_else(|| {
+            ScanError::Internal("registration response contained no peers".into())
+        })?;
+
+    let endpoint = match &peer.endpoint {
+        RespEndpoint::HostPort(host_port) => host_port.clone(),
+        RespEndpoint::Detailed { host } => host.clone(),
+    };
+
+    let client_id = STANDARD
+        .decode(&parsed.config.client_id)
+        .map_err(|e| ScanError::Internal(format!("decode registration client_id: {e}")))?;
+    if client_id.is_empty() {
+        return Err(ScanError::Internal(
+            "registration response contained an empty client_id".into(),
+        ));
+    }
+
+    let mut reserved = [0u8; 3];
+    for (slot, byte) in reserved.iter_mut().zip(&client_id) {
+        *slot = *byte;
+    }
+
+    Ok(ParsedRegistration {
+        peer_public_key: peer.public_key.clone(),
+        endpoint,
+        reserved,
+    })
+}
+
+/// Decodes a registration response body into the identity fields it carries.
+///
+/// The private key is not in the response; the caller pairs these parts with
+/// the keypair it generated. Errors name what failed and the next step.
+pub fn parse_registration(body: &str) -> Result<crate::identity::Identity, ScanError> {
+    // A registration response never carries the private key, so a fixed
+    // placeholder stands in for it; callers overwrite it with their keypair.
+    let parsed = parse_registration_body(body)?;
+    Ok(crate::identity::Identity {
+        private_key: String::new(),
+        peer_public_key: parsed.peer_public_key,
+        endpoint: parsed.endpoint,
+        reserved: parsed.reserved,
+    })
 }
 
 /// Human-readable cause for a refused registration, keyed by HTTP status.
@@ -188,35 +262,17 @@ pub async fn register(force: bool, cancel: &CancellationToken) -> Result<Identit
         return Err(registration_rejected(status, API_VERSION));
     }
 
-    let parsed: Resp = resp
-        .json()
+    let body_text = resp
+        .text()
         .await
-        .map_err(|e| ScanError::Internal(format!("parse registration response: {e}")))?;
-
-    let peer =
-        parsed.config.peers.first().ok_or_else(|| {
-            ScanError::Internal("registration response contained no peers".into())
-        })?;
-
-    let client_id = STANDARD
-        .decode(&parsed.config.client_id)
-        .map_err(|e| ScanError::Internal(format!("decode registration client_id: {e}")))?;
-    if client_id.is_empty() {
-        return Err(ScanError::Internal(
-            "registration response contained an empty client_id".into(),
-        ));
-    }
-
-    let mut reserved = [0u8; 3];
-    for (slot, byte) in reserved.iter_mut().zip(&client_id) {
-        *slot = *byte;
-    }
+        .map_err(|e| ScanError::Internal(format!("read registration response: {e}")))?;
+    let parsed = parse_registration_body(&body_text)?;
 
     let identity = Identity {
         private_key: STANDARD.encode(secret.to_bytes()),
-        peer_public_key: peer.public_key.clone(),
-        endpoint: peer.endpoint.clone(),
-        reserved,
+        peer_public_key: parsed.peer_public_key,
+        endpoint: parsed.endpoint,
+        reserved: parsed.reserved,
     };
     store_identity(&identity)?;
 

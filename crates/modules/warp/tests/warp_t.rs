@@ -294,3 +294,40 @@ fn t9_store_from_fields_rejects_bad_input() {
         }
     }
 }
+
+/// The registration response's endpoint became an object with per-family
+/// addresses plus a host:port (captured live 2026-12-01); `host` is the field
+/// wgcf also reads. `parse_registration` must decode it into the identity.
+#[test]
+fn t6_registration_response_decodes_new_endpoint_shape() {
+    let body = r#"{
+        "id": "73766dbf-47ed-460b-909b-cf3967b1bf69",
+        "account": {"account_type": "free", "role": "child"},
+        "config": {
+            "client_id": "aqzV",
+            "peers": [{
+                "public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+                "endpoint": {
+                    "v4": "162.159.192.7:0",
+                    "v6": "[2606:4700:d0::a29f:c007]:0",
+                    "host": "engage.cloudflareclient.com:2408",
+                    "ports": [2408, 500, 1701, 4500]
+                }
+            }],
+            "interface": {"addresses": {"v4": "172.16.0.2", "v6": "2606:4700:110:8def:d792:ba08:dc4a:a332"}}
+        },
+        "token": "aace42fc-785f-4435-9036-eb10f62821c9"
+    }"#;
+    let identity =
+        cftool_warp::parse_registration(body).expect("the live 2026-12 shape must decode");
+    assert_eq!(
+        identity.peer_public_key,
+        "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+    );
+    assert_eq!(identity.endpoint, "engage.cloudflareclient.com:2408");
+    assert_eq!(
+        identity.reserved,
+        [0x6a, 0xac, 0xd5],
+        "client_id aqzV is base64 of three bytes"
+    );
+}

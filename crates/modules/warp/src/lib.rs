@@ -28,8 +28,8 @@ pub use options::{
 pub use plan::{Lcg, build_plan, default_plan_for_test, lcg_walk24, ports_for};
 pub use probe::{WarpProbe, classify_response, decode_key, derive_wire_index};
 pub use registration::{
-    API_VERSION, BUILD_NUMBER, CLIENT_VERSION, USER_AGENT, make_client, register,
-    registration_hint, registration_rejected,
+    API_VERSION, BUILD_NUMBER, CLIENT_VERSION, USER_AGENT, make_client, parse_registration,
+    register, registration_hint, registration_rejected,
 };
 
 static DIALOGS: &[cftool_core::options::DialogSpec] = &[IDENTITY_DIALOG];
