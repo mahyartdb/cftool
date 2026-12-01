@@ -12,6 +12,20 @@ export { IdentityStatus, Progress, Row, ScanDone };
 export type OptionValue = boolean | number | string | string[];
 export type Options = Record<string, OptionValue>;
 
+/**
+ * Serde's default enum encoding: `OptionValue` travels as `{"Number": 512}`,
+ * `{"Text": "x"}`, `{"Bool": true}` or `{"List": [...]}`, tagged by variant.
+ * `kind` comes from the option's declaration.
+ */
+const tagged = (kind: string, value: OptionValue) => {
+  switch (kind) {
+    case "bool": return { Bool: value };
+    case "number": return { Number: value };
+    case "list": return { List: value };
+    default: return { Text: value };
+  }
+};
+
 export type Phase =
   | { readonly _tag: "Idle" }
   | { readonly _tag: "Running"; readonly completed: number; readonly alive: number; readonly total: number }
@@ -113,8 +127,10 @@ export const init = () =>
     selectedId: s.selectedId || (modules[0]?.id ?? ""),
     identityPresent: identity.present,
   }));
-    yield* Effect.acquireRelease(subscribeAll, (unlisten) => Effect.sync(() => unlisten()));
-  }).pipe(Effect.scoped, Effect.runPromise);
+  // The listeners live for the page's lifetime, so no scoped release: an
+  // `Effect.scoped` here would unsubscribe as soon as init resolves.
+  yield* subscribeAll;
+  }).pipe(Effect.runPromise);
 
 /**
  * Run an effect from a Tauri event callback, where there is no runtime.
@@ -128,30 +144,34 @@ const run = (effect: Effect.Effect<unknown, unknown, any>): void => {
   );
 };
 
+/** State edits run immediately; components call these from event handlers. */
+const edit = (f: (s: AppState) => AppState) => Effect.runSync(SubscriptionRef.update(appState, f));
+
 export const selectModule = (id: string) =>
-  update((s) => ({ ...s, selectedId: id, phase: { _tag: "Idle" }, rows: [] }));
+  edit((s) => ({ ...s, selectedId: id, phase: { _tag: "Idle" }, rows: [] }));
 
 export const editOption = (moduleId: string, key: string, value: OptionValue | undefined) =>
-  update((s) => {
+  edit((s) => {
     const forModule = { ...(s.edits[moduleId] ?? {}) };
     if (value === undefined) delete forModule[key];
     else forModule[key] = value;
     return { ...s, edits: { ...s.edits, [moduleId]: forModule } };
   });
 
-export const setShowFiltered = (show: boolean) => update((s) => ({ ...s, showFiltered: show }));
+export const setShowFiltered = (show: boolean) => edit((s) => ({ ...s, showFiltered: show }));
 
-export const dismissNotice = () => update((s) => ({ ...s, notice: Option.none() }));
+export const dismissNotice = () => edit((s) => ({ ...s, notice: Option.none() }));
 
-/** The selected module's options: declared defaults under the user's edits. */
-export function currentOptions(s: AppState): Options {
+/** The selected module's options on the wire: declared defaults under the
+ *  user's edits, each tagged by its declared kind. */
+function currentOptionsWire(s: AppState): Record<string, unknown> {
   const module = s.modules.find((m) => m.id === s.selectedId);
   if (!module) return {};
-  const out: Options = {};
+  const out: Record<string, unknown> = {};
   for (const option of module.options) {
     const edited = s.edits[module.id]?.[option.key];
     const value = edited !== undefined ? edited : defaultOf(option);
-    if (value !== undefined) out[option.key] = value;
+    if (value !== undefined) out[option.key] = tagged(option.kind, value);
   }
   return out;
 }
@@ -177,17 +197,20 @@ export const startScan = () =>
     }));
     // Resolves when the scan ends; progress and rows arrive as events. A plan
     // error (bad option, missing identity) rejects here and becomes Failed.
-    yield* call("start_scan", { moduleId: s.selectedId, options: currentOptions(s) }).pipe(
+    yield* call("start_scan", { moduleId: s.selectedId, options: { values: currentOptionsWire(s) } }).pipe(
       Effect.catch((e) => update((t) => ({ ...t, phase: { _tag: "Failed", message: e.message } }))),
     );
   }).pipe(Effect.runPromise);
 
 export const cancelScan = () => Effect.runPromise(call("cancel_scan"));
 
-export const runCommand = (moduleId: string, command: string, args: Options = {}) =>
+/** Run a module-declared command. Declared command args are text fields
+ *  (the identity dialog's), so every value is tagged `Text`. */
+export const runCommand = (moduleId: string, command: string, args: Record<string, string> = {}) =>
   Effect.gen(function* () {
     yield* update((s) => ({ ...s, notice: Option.none() }));
-    yield* call("run_command", { moduleId, command, args }).pipe(
+    const values = Object.fromEntries(Object.entries(args).map(([k, v]) => [k, { Text: v }]));
+    yield* call("run_command", { moduleId, command, args: { values } }).pipe(
       Effect.catch((e) => update((s) => ({ ...s, notice: Option.some(e.message) }))),
     );
     yield* refreshIdentity;
