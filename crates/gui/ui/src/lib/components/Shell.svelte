@@ -107,37 +107,46 @@
       </div>
     {/if}
 
-    <div class="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-4">
-      {#if module}
-        <OptionsForm {module} {app} running={!!running} />
-      {/if}
-
-      <!-- Scan bar -->
-      <div class="flex items-center gap-3">
-        {#if running}
-          <Button size="sm" variant="secondary" onclick={() => void cancelScan()}>Cancel</Button>
-          <div class="bg-muted h-2 w-48 overflow-hidden rounded-full">
-            <div class="bg-primary h-full rounded-full transition-all" style="width: {progress}%"></div>
+    <!-- Two scroll owners, one each: the form scrolls its own region; the
+         results region fills the rest and scrolls its table. The table is
+         then reachable at any window height and any module's field count. -->
+    <div class="flex min-h-0 flex-1 flex-col gap-4 px-6 py-4">
+      <div class="flex flex-none flex-col gap-4">
+        {#if module}
+          <div class="max-h-[45vh] overflow-y-auto pr-1">
+            <OptionsForm {module} {app} running={!!running} />
           </div>
-          <span class="text-muted-foreground text-sm tabular-nums">
-            {running.completed} / {running.total} probed · {running.alive} alive
-          </span>
-        {:else}
-          <Button size="sm" onclick={() => void startScan()}>Start scan</Button>
-          {#if done}
-            <span class="text-muted-foreground text-sm tabular-nums">
-              Done in {(done.wall_ms / 1000).toFixed(1)}s · {done.probed} probed ·
-              {done.alive} alive · {done.filtered} filtered
-              {#if done.cancelled}· cancelled{/if}
-            </span>
-          {:else if failed}
-            <span class="text-destructive text-sm">{failed}</span>
-          {/if}
         {/if}
+
+        <!-- Scan bar -->
+        <div class="flex items-center gap-3">
+          {#if running}
+            <Button size="sm" variant="secondary" onclick={() => void cancelScan()}>Cancel</Button>
+            <div class="bg-muted h-2 w-48 overflow-hidden rounded-full">
+              <div class="bg-primary h-full rounded-full transition-all" style="width: {progress}%"></div>
+            </div>
+            <span class="text-muted-foreground text-sm tabular-nums">
+              {running.completed} / {running.total} probed · {running.alive} alive
+            </span>
+          {:else}
+            <Button size="sm" onclick={() => void startScan()}>Start scan</Button>
+            {#if done}
+              <span class="text-muted-foreground text-sm tabular-nums">
+                Done in {(done.wall_ms / 1000).toFixed(1)}s · {done.probed} probed ·
+                {done.alive} alive · {done.filtered} filtered
+                {#if done.cancelled}· cancelled{/if}
+              </span>
+            {:else if failed}
+              <span class="text-destructive text-sm">{failed}</span>
+            {/if}
+          {/if}
+        </div>
       </div>
 
       {#if module}
-        <ResultsTable {module} {app} />
+        <div class="flex min-h-0 flex-1 flex-col">
+          <ResultsTable {module} {app} />
+        </div>
       {/if}
     </div>
   </main>

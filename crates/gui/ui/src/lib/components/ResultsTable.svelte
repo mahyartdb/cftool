@@ -18,7 +18,7 @@
   }
 </script>
 
-<div class="border-border overflow-hidden rounded-lg border">
+<div class="border-border flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border">
   <div class="bg-muted/40 flex items-center justify-between border-b px-3 py-2">
     <span class="text-sm font-medium">Results</span>
     <label class="flex items-center gap-2 text-xs">
@@ -29,7 +29,7 @@
       {/if}
     </label>
   </div>
-  <div class="max-h-[46vh] overflow-auto">
+  <div class="min-h-0 flex-1 overflow-auto">
     <Table.Root>
       <Table.Header>
         <Table.Row>
