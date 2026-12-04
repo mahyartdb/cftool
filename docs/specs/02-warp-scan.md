@@ -197,3 +197,193 @@ Per-endpoint finding (implements arch §4 `ModuleFinding`). The module declares 
 - No MASQUE/TCP-443 fallback probes in v1 (research §4 flags this as needed where UDP is fully dropped; it's the first candidate post-v1 feature — recorded as future, not spec'd here).
 - No AmneziaWG junk-parameter search (`find-junk` loops) in v1; the noise presets cover the light/heavy spectrum. AWG profile search is a post-v1 candidate.
 - No config/profile export (Vision N2).
+
+## 11. Addendum: port discovery, tier 2 and config export (2026-12-03)
+
+This addendum supersedes the clauses it names. Everything it does not name
+stands as written above. The owner approved lifting three §10 non-goals
+(MASQUE excepted, see §11.5) and the §7 "post-v1" status.
+
+### 11.1 Port discovery is the default (supersedes §3's mode table and default)
+
+`port-mode` gains a `discovery` mode and makes it the default. Its ports are
+the **primary four first** — `2408, 500, 1701, 4500`, in that order — followed
+by the other 50 ports of the canonical 54-port list in a per-address shuffled
+order, and the plan sets `stop_on_first_answer`. The primary four are the
+ports WARP endpoints answer most reliably; the rest is the sweep a filtered
+network needs, paid only when nothing primary answers.
+
+| Mode | Ports | Default |
+| --- | --- | --- |
+| `discovery` | primary four, then the remaining 50; stops at the first answer | ✓ |
+| `pinned` | 2408 only | |
+| `standard` | 500, 1701, 2408, 4500 | |
+| `full` | the canonical 54-port list; stops at the first answer | |
+
+Two further options shape the port list:
+
+- `port` (1–65535): pins every address to one port and overrides `port-mode`.
+- `sweep-ports` (`first` default, `open`): `first` keeps the first answering
+  port per address; `open` reports every answering port as its own row and
+  turns `stop_on_first_answer` off.
+
+**The default sample drops from 256 to 8 addresses per /24.** Discovery at
+256 per /24 is infeasible: 3,584 addresses × 54 ports × 7 packets is far above
+the 250,000-packet ceiling and its floor is far above 90 s. At 8 per /24 the
+default plan is 14 × 8 = **112 addresses**, discovery gives 112 × 54 =
+**6,048 endpoints** and 6,048 × 7 = **42,336 charged packets** (light noise),
+and its floor is ceil(112 / 512) = 1 wave × 54 ports × 1.525 s ≈ **83 s**,
+inside the 90 s default. `sample-per-subnet 256` still selects the whole /24
+and is the way to scan exhaustively with `pinned` or `standard`.
+
+**Discovery is two target groups.** The runner expands `targets` in order and
+dispatches under a semaphore, and `stop_on_first_answer` is only consulted
+before a probe is dispatched. With all 54 ports on one target, the first wave
+puts every port of the first ~9 addresses in flight before any answer comes
+back, leaving nothing to stop: measured, 6,046 of 6,048 endpoints answered.
+The plan therefore emits each address twice — once with the primary four, once
+with the extended 50 — with **all primary groups before all extended groups**.
+The first wave is then the primary four of every address. Measured with the
+fix: 992 probes and 2.4 s for the same plan, a 6× reduction.
+
+**"First answering port" is settled in `finalize`, not by the runner.** An
+address's primary ports are dispatched together, so several can answer before
+any is marked as the address's answer. With `sweep-ports first`,
+`finalize` keeps the fastest answering port of each address and marks every
+other port of that address `is_filtered() == true`; nothing is dropped. No
+finding is removed for it — the duplicates stay in the model and in JSON.
+
+**`results` counts rows a user sees.** The top-N cut skips rows that are
+already filtered, whether by the first-answer rule or an RTT bound. Without
+that, one fast address's duplicates crowd every other endpoint out of the
+table: measured, 2 rows shown instead of 50.
+
+**Defaults changed with this.** `results` is **50** (was 8): discovery finds
+hundreds of alive endpoints, and 8 hid 99% of them behind "Show filtered".
+`max-rtt` is **2000 ms** (was 400): on a slow network every answering endpoint
+can be slower than 400 ms — measured, 1,422–1,487 ms for all 12 that answered
+— and the old default then produced an empty table with every endpoint hidden.
+A user on a healthy network can lower it to rank a tight field. Tier 2 gets
+its own bound, `validate-count` (1–50, default 10), so a larger `results`
+does not silently multiply how many tunnels are brought up.
+
+§6's "Default plan" paragraph, and every number in §6 and §9 derived from
+3,584 addresses on one port, are superseded by this paragraph. The old
+`full`-at-defaults rejection (§9 T3) survives in a new form: `full` over
+every /24 (`sample-per-subnet 256`) still breaches the ceiling and is still
+rejected.
+
+### 11.2 Tier 2 ships, without a TUN driver (supersedes §7)
+
+§7 was designed around a TUN adapter, wintun and elevation. It ships instead
+as a **userspace** tunnel: `boringtun::noise::Tunn` is a pure state machine,
+so one task owns a UDP socket, the `Tunn` and the IP demux, and no driver and
+no administrator rights are needed. It is still OFF by default and enabled by
+the `validate` option (the `--validate` of §7's release gate).
+
+What differs from §7's design:
+
+- **No TUN interface and no elevation precondition**, so §7 step 1's skip
+  path does not exist: tier 2 runs everywhere, including the GUI.
+- **In-tunnel TCP is built in-process**, not by the OS: a minimal TCP state
+  machine (three-way handshake, in-order delivery with a reorder buffer, FIN)
+  carries the TLS exchange.
+- **The meta fetch reads `/cdn-cgi/trace`, not `/meta`.** `speed.cloudflare.com/meta`
+  now answers 403 to every client, verified from the host and not only through
+  the tunnel; `/cdn-cgi/trace` is the supported endpoint and carries the same
+  `colo` and `loc`. It has no city or region, so `node_location` is left
+  empty rather than guessed.
+- **Whole-pass cap is 40 s**, not §7's 15 s: the echo burst takes about a
+  second, and the TLS exchange through a lossy tunnel costs a round trip per
+  retransmission.
+- §7 step 7's `teardown-timeout` log line does not exist: the tunnel is one
+  task that `Drop` aborts, so there is no interface to remove and nothing to
+  time out.
+
+**Wire format, verified live.** WARP carries its client id in the three
+`reserved` bytes of WireGuard's little-endian u32 message type. The id
+overwrites bytes 1..4 of the packet **in place**; inserting it after the type
+byte instead shifts every field, produces a 151-byte initiation, and the
+server silently drops it. Inbound datagrams have their reserved bytes zeroed
+before `decapsulate`, which checks they are zero; the length is unchanged.
+
+The echo burst fires 10 echoes 100 ms apart and collects replies afterwards,
+each matched by sequence number. A blocking wait per echo would cost the full
+timeout for every lost echo.
+
+**New options:** `validate` (bool, default false), `validate-count` (1–50,
+default 10), `tunnel-concurrency` (1–64, default 10), `node`, `country`,
+`exclude-node`, `exclude-country` (lists of IATA colo codes / ISO country
+codes; empty means no filter). The filters mark a finding `is_filtered() ==
+true`, they never drop it. A finding with no colo (tier 2 off, or the trace
+fetch failed) passes an empty filter and fails any non-empty include list.
+
+**New columns:** `tun_rtt_ms`, `loss_pct`, `node_location`, alongside the
+`colo` and `exit_country` columns §8 already reserved. `status` gains
+`torn-down`, and a torn-down finding ranks `(1 << 32) | rtt_us` as §8
+describes.
+
+### 11.3 Config export ships (lifts the third §10 non-goal)
+
+`cftool warp export --endpoint ip:port [--format wg|awg|mihomo] [--mtu N]
+[--awg] [--out FILE]` renders a ready-to-import client config for the stored
+identity. It is a declared subcommand, so the CLI and GUI reach it through the
+shared metadata like every other command.
+
+- `wg` is wgcf's profile template verbatim.
+- `awg` is the same `.conf` with the AmneziaWG keys; the defaults are
+  warpscout's (`Jc 6`, `Jmin 10`, `Jmax 50`, `I1` the DNS-query signature).
+- `mihomo` is a single `proxies:` entry in mihomo's WireGuard shape, the only
+  format that carries the three `reserved` bytes — a wg-quick `.conf` has no
+  key for them.
+- **usque is deliberately absent.** Its `config.json` describes a MASQUE
+  device (an ECDSA key, an access token, a licence), none of which a
+  WireGuard identity carries, so no honest usque config can be rendered from
+  one.
+
+The `Address` lines are WARP's fixed `172.16.0.2` and warpscout's v6
+fallback: `Identity` stores only key material, not the per-device addresses
+the registration response carries.
+
+### 11.4 AmneziaWG is export-only
+
+`export --format awg` writes a valid AmneziaWG config, and the scanner does
+**not** probe with AmneziaWG obfuscation. The noise presets (§6) are the only
+on-wire masking the probe performs.
+
+### 11.5 MASQUE is not implemented, and says so
+
+MASQUE is not a transport choice on the WireGuard identity. It needs an ECDSA
+P-256 key enrolled through a different registration API, its own address
+pools and ports, a CONNECT-IP client over QUIC, and a patched `h3` that
+accepts Cloudflare's `cf-connect-ip` protocol name and the deprecated
+`0x276` datagram setting. None of that ships here, and **the `transport`
+option does not exist**: an option that is accepted and silently behaves as
+WireGuard would be a false claim in the UI.
+
+**Where that work would start**, so it is not rediscovered:
+
+- `h3` 0.0.8's `:protocol` pseudo-header is a closed enum (`src/ext.rs`):
+  only `webtransport` and `connect-udp`, with `ProtocolInner` private and the
+  value hard-coded in both `as_str` and `FromStr`. Cloudflare's
+  `cf-connect-ip` cannot be sent through the published crate; it takes a
+  vendored copy under a `[patch.crates-io]` entry with one `ConnectIp`
+  variant added in that file.
+- `SettingId::H3_DATAGRAM = 0x33` is hard-coded in `is_supported()`
+  (`src/proto/frame.rs`), and Cloudflare wants `0x276`: a second edit to the
+  same vendored copy.
+- `quinn 0.11.12` is already in `Cargo.lock` through `reqwest` for other
+  targets; `h3 0.0.8` and `h3-quinn 0.0.10` are the crates to add.
+- A vendored `h3` under a path dependency is held to the workspace's
+  `-D warnings` gate where a registry crate is not, so its manifest needs a
+  `[lints]` table allowing upstream's own lints.
+
+### 11.6 Live tests
+
+Two `#[ignore]` tests hit Cloudflare and need a registered identity:
+`live_handshake_against_engage_endpoint` (tier 1, the control) and
+`live_tier2_against_engage_endpoint` (tier 2). The endpoint flaps — a
+handshake timeout is a network result, not a test failure — so the tier-2
+assertion is conditional: a tunnel that comes up must answer an echo and read
+its exit. A verified run reported `colo LAX`, `country US`, matching what the
+host's own `/cdn-cgi/trace` says about the same exit.

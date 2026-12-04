@@ -147,3 +147,37 @@ Per-endpoint finding (implements arch §4 `ModuleFinding`). cdn probes one port 
 - No DNS-record automation, no third-party 优选 APIs (research §4 "deliberately not adopting").
 - No `/cdn-cgi/trace` colo confirmation in v1 (cheap add, listed as v1.1 candidate).
 
+## 9. Addendum: the download phase ships (2026-12-03)
+
+§4 step 3 described the download phase, but until this addendum nothing ever
+called `apply_speed`: the six `speed*` options were declared, defaulted and
+validated, and `speed_mb_per_s` was always null. `finalize` now runs the
+phase when `speed` is set — over the `ok`, unfiltered findings in rank order,
+capped at `min(speed_count, 10)` candidates — and feeds the results to
+`apply_speed`.
+
+The implementation follows §4 step 3 with three differences, which this
+addendum makes the contract:
+
+- **Samples are taken every 1 s, not every 100 ms.** The EWMA itself is
+  unchanged (`s ← 0.25·x + 0.75·s`, seeded with the first window), and a
+  download that ends inside its first second still scores its one partial
+  window instead of zero.
+- **`truncated` is set.** A download the byte budget ends marks its finding
+  `truncated: true`; one the server finishes, or the time window closes,
+  stays `false`. A failed download (connect error, non-2xx, below the 0.01
+  MB/s floor) is `origin-suspect` and not a truncation.
+- **The byte budget may overshoot by one chunk.** The read is bounded per
+  `Response::chunk`, which cannot be sized in advance without the `stream`
+  feature; the overshoot is at most one chunk, never more.
+
+Each candidate's download is capped at `speed_time_s` plus a one-second
+connect grace, and the phase honours cancellation between candidates and
+mid-download.
+
+Tests: `t7_speed_download_measures_rate`,
+`t7_speed_download_failure_marks_origin_suspect`,
+`t7_speed_byte_budget_marks_the_finding_truncated`,
+`t7_speed_download_ended_by_the_server_is_not_truncated` (hermetic, over a
+loopback fixture server), and `t7_speed_disabled_skips_download`.
+
