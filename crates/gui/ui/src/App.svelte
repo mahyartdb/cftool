@@ -31,7 +31,7 @@
 <Toaster position="bottom-right" richColors />
 
 {#if error}
-  <div class="bg-background text-foreground flex h-screen items-center justify-center p-8">
+  <div role="alert" class="bg-background text-foreground flex h-screen items-center justify-center p-8">
     <div class="max-w-md text-center">
       <h1 class="text-lg font-semibold">Couldn't start cftool</h1>
       <p class="text-muted-foreground mt-2 text-sm">{error}</p>

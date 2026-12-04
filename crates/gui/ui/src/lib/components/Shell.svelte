@@ -16,9 +16,6 @@
   const running = $derived(app.phase._tag === "Running" ? app.phase : null);
   const done = $derived(app.phase._tag === "Done" ? app.phase.summary : null);
   const failed = $derived(app.phase._tag === "Failed" ? app.phase.message : null);
-  const progress = $derived(
-    running && running.total > 0 ? Math.round((running.completed / running.total) * 100) : 0,
-  );
 
   // Module-declared actions, resolved by kind; the shell has no module branch.
   const dialogs = $derived(new Map((module?.dialogs ?? []).map((d) => [d.id, d])));
@@ -44,7 +41,7 @@
       </div>
       <p class="text-muted-foreground mt-1 text-xs">Cloudflare endpoint scanner</p>
     </div>
-    <nav class="flex-1 px-2">
+    <nav class="flex-1 px-2" aria-label="Modules">
       {#each app.modules as m (m.id)}
         <button
           type="button"
@@ -52,6 +49,7 @@
           class:bg-sidebar-accent={m.id === app.selectedId}
           class:font-medium={m.id === app.selectedId}
           disabled={!!running}
+          aria-current={m.id === app.selectedId ? "page" : undefined}
           onclick={() => selectModule(m.id)}
         >
           {m.name}
@@ -79,11 +77,23 @@
   <!-- Main -->
   <main class="flex min-w-0 flex-1 flex-col">
     <header class="flex items-center justify-between gap-4 border-b px-6 py-3">
-      <div class="min-w-0">
+      <div class="min-w-0 flex items-baseline gap-3">
         <h1 class="truncate text-base font-semibold">{module?.name}</h1>
         <p class="text-muted-foreground truncate text-xs">{module?.description}</p>
       </div>
       <div class="flex shrink-0 items-center gap-2">
+        <!-- The results table owns ~100 focus stops (a copy and export button
+             per row); without this a keyboard user tabs through all of them. -->
+        <a
+          href="#results-region"
+          class="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:rounded-md focus:bg-background focus:px-3 focus:py-2 focus:text-sm focus:underline focus:shadow-lg"
+          onclick={(e) => {
+            e.preventDefault();
+            document.getElementById("results-region")?.focus();
+          }}
+        >
+          Skip to results
+        </a>
         {#each module?.actions ?? [] as action (action.id)}
           {#if action.kind === "open-dialog"}
             <Button variant="outline" size="sm" disabled={!!running} onclick={() => (openDialog = action.target)}>
@@ -99,7 +109,7 @@
     </header>
 
     {#if Option.isSome(app.notice)}
-      <div class="border-b px-6 py-2 text-sm">
+      <div class="border-b px-6 py-2 text-sm" role="status">
         <span class="text-muted-foreground">{app.notice.value}</span>
         <button class="text-muted-foreground hover:text-foreground ml-2 text-xs underline" onclick={() => dismissNotice()}>
           Dismiss
@@ -122,22 +132,25 @@
         <div class="flex items-center gap-3">
           {#if running}
             <Button size="sm" variant="secondary" onclick={() => void cancelScan()}>Cancel</Button>
-            <div class="bg-muted h-2 w-48 overflow-hidden rounded-full">
-              <div class="bg-primary h-full rounded-full transition-all" style="width: {progress}%"></div>
-            </div>
-            <span class="text-muted-foreground text-sm tabular-nums">
+            <progress
+              class="bg-muted h-2 w-48 appearance-none overflow-hidden rounded-full border-0 [&::-webkit-progress-bar]:bg-transparent [&::-webkit-progress-value]:bg-primary [&::-webkit-progress-value]:transition-[inline-size] [&::-moz-progress-bar]:bg-primary"
+              max={running.total}
+              value={running.completed}
+              aria-label="Scan progress"
+            ></progress>
+            <span class="text-muted-foreground text-sm tabular-nums" role="status">
               {running.completed} / {running.total} probed · {running.alive} alive
             </span>
           {:else}
             <Button size="sm" onclick={() => void startScan()}>Start scan</Button>
             {#if done}
-              <span class="text-muted-foreground text-sm tabular-nums">
+              <span class="text-muted-foreground text-sm tabular-nums" role="status">
                 Done in {(done.wall_ms / 1000).toFixed(1)}s · {done.probed} probed ·
                 {done.alive} alive · {done.filtered} filtered
                 {#if done.cancelled}· cancelled{/if}
               </span>
             {:else if failed}
-              <span class="text-destructive text-sm">{failed}</span>
+              <span class="text-destructive text-sm" role="alert">{failed}</span>
             {/if}
           {/if}
         </div>

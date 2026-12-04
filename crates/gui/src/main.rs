@@ -489,6 +489,29 @@ async fn export_file(
     Ok(true)
 }
 
+/// Renders a ready-to-import client config for one scanned endpoint of the
+/// stored WARP identity. The text is returned to the UI, which previews it and
+/// hands it to [`export_file`] to save.
+#[tauri::command]
+fn export_config(endpoint: String, format: String) -> Result<String, String> {
+    let format = cftool_warp::ConfigFormat::parse(&format)
+        .ok_or_else(|| format!("unknown format {format:?}"))?;
+    let endpoint: std::net::SocketAddr = endpoint
+        .parse()
+        .map_err(|_| format!("not an endpoint: {endpoint}"))?;
+    let identity = cftool_warp::load_identity().map_err(|e| e.to_string())?;
+    cftool_warp::render_config(
+        format,
+        &cftool_warp::ExportRequest {
+            identity: &identity,
+            endpoint,
+            mtu: 1_280,
+            awg: None,
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -499,7 +522,8 @@ fn main() {
             run_command,
             start_scan,
             cancel_scan,
-            export_file
+            export_file,
+            export_config
         ])
         .run(tauri::generate_context!())
         .expect("error while running cftool");

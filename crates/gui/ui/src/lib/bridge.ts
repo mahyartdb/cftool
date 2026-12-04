@@ -56,9 +56,9 @@ const empty: AppState = {
   notice: Option.none(),
 };
 
-const call = (command: string, args?: Record<string, unknown>) =>
+const call = <T = unknown>(command: string, args?: Record<string, unknown>) =>
   Effect.tryPromise({
-    try: () => invoke<unknown>(command, args),
+    try: () => invoke<T>(command, args),
     catch: (e) => new Error(String(e)),
   });
 
@@ -218,3 +218,8 @@ export const runCommand = (moduleId: string, command: string, args: Record<strin
 
 export const exportFile = (defaultName: string, content: string) =>
   Effect.runPromise(call("export_file", { defaultName, content })).then((r) => r === true);
+
+/** Render a client config for a scanned endpoint. Rejects with the backend's
+ *  reason (no identity, unknown format) for the caller to show inline. */
+export const renderConfig = (endpoint: string, format: string) =>
+  Effect.runPromise(call<string>("export_config", { endpoint, format }));

@@ -10,6 +10,7 @@
 @source "./lib/components/Shell.svelte";
 @source "./lib/components/OptionsForm.svelte";
 @source "./lib/components/ResultsTable.svelte";
+@source "./lib/components/ExportDialog.svelte";
 @source "./lib/components/IdentityDialog.svelte";
 
 @custom-variant dark (&:is(.dark *));
@@ -33,7 +34,9 @@
 	--destructive-foreground: oklch(0.985 0 0);
 	--border: oklch(0.922 0 0);
 	--input: oklch(0.922 0 0);
-	--ring: oklch(0.708 0 0);
+	/* Focus rings are drawn at 50% opacity, so the token needs headroom: a
+	   0.708 grey measured 2.58:1 on white, below the 3:1 of WCAG 2.4.11. */
+	--ring: oklch(0.55 0 0);
 	--chart-1: oklch(0.646 0.222 41.116);
 	--chart-2: oklch(0.6 0.118 184.704);
 	--chart-3: oklch(0.398 0.07 227.392);
@@ -47,7 +50,7 @@
 	--sidebar-accent: oklch(0.97 0 0);
 	--sidebar-accent-foreground: oklch(0.205 0 0);
 	--sidebar-border: oklch(0.922 0 0);
-	--sidebar-ring: oklch(0.708 0 0);
+	--sidebar-ring: oklch(0.55 0 0);
 }
 
 .dark {
@@ -69,7 +72,7 @@
 	--destructive-foreground: oklch(0.637 0.237 25.331);
 	--border: oklch(0.269 0 0);
 	--input: oklch(0.269 0 0);
-	--ring: oklch(0.439 0 0);
+	--ring: oklch(0.68 0 0);
 	--chart-1: oklch(0.488 0.243 264.376);
 	--chart-2: oklch(0.696 0.17 162.48);
 	--chart-3: oklch(0.769 0.188 70.08);
@@ -128,13 +131,39 @@
 }
 
 @layer base {
+	/* shadcn-svelte base contract: every border defaults to the theme border
+	   color (Tailwind preflight defaults it to currentColor, which turns
+	   table/panel separators white in dark mode). */
 	* {
 		@apply border-border outline-ring/50;
+	}
+	:root {
+		color-scheme: light dark;
+	}
+	html {
+		accent-color: var(--primary);
+		@apply font-sans;
 	}
 	body {
 		@apply bg-background text-foreground;
 	}
-	html {
-		@apply font-sans;
+	/* Native modal dialogs (bits-ui uses <dialog> under the hood): stop scroll
+	   gestures chaining to the page behind the dialog. */
+	dialog:modal {
+		overscroll-behavior: contain;
+	}
+	dialog::backdrop {
+		overflow: hidden;
+		overscroll-behavior: contain;
+	}
+	/* Honor Windows High Contrast / forced colors: restore visible separators
+	   and focus that rely on backgrounds and shadows elsewhere. */
+	@media (forced-colors: active) {
+		[data-slot="table-row"] {
+			border-bottom: 1px solid CanvasText;
+		}
+		[data-slot="switch"] {
+			border: 1px solid ButtonText;
+		}
 	}
 }

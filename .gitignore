@@ -19,3 +19,7 @@ cftool.toml
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Agent skill installs (local tooling, not project code)
+crates/gui/ui/.agents/
+crates/gui/ui/skills-lock.json
