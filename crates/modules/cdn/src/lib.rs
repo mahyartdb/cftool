@@ -15,7 +15,7 @@ use cftool_core::result::{ColumnSpec, ModuleFinding, ModuleId};
 use cftool_core::target::TargetPlan;
 use tokio_util::sync::CancellationToken;
 
-pub use finding::{CdnFinding, apply_speed, ewma, loss_pct, mean_rtt_us};
+pub use finding::{CdnFinding, SpeedSample, apply_speed, ewma, loss_pct, mean_rtt_us};
 pub use options::{
     COLUMNS, CdnMode, CdnOptions, OPTIONS_SPEC, mode_name, per_probe_timeout, resolved_default,
 };

@@ -1,12 +1,26 @@
-//! CDN findings: filter marking (T3), ranking, and the T7 speed policy.
+//! CDN findings: filter marking (T3), ranking, and the T7 download/speed phase.
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use cftool_core::error::ScanError;
 use cftool_core::options::ModuleOptions;
 use cftool_core::probe::{AttemptRecord, BoxFuture, ProbeOutcome, ProbeVerdict};
 use cftool_core::result::{CellValue, FindingRow, ModuleFinding};
+use reqwest::Url;
+use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::options::{COLUMNS, CdnOptions};
+use crate::probe::pinned_client;
+
+const BYTES_PER_MB: f64 = 1_000_000.0;
+/// Rates below this are the CFST origin-IP false positive: the endpoint passes
+/// TCP/TLS but serves no useful body.
+const SPEED_FLOOR_MB_PER_S: f64 = 0.01;
+const SPEED_SAMPLE: Duration = Duration::from_secs(1);
+/// Connect and first-response headroom on top of `speed_time_s`.
+const SPEED_CONNECT_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub struct CdnFinding {
@@ -87,11 +101,27 @@ pub fn ewma(windows: &[f64]) -> Option<f64> {
     Some(state)
 }
 
-/// Build one finding per alive outcome, mark filtered rows, and return them in
-/// rank order. Cancellation does not truncate the pass in v1.
+/// One candidate's download result.
 ///
-/// The live HTTP download is driven by the CLI/integration layer, which feeds
-/// measured rates to [`apply_speed`]; that helper is the tested policy seam.
+/// `truncated` is true only when the scan's byte budget ended the download; a
+/// download the server finished, or the time window closed, is not truncated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeedSample {
+    /// EWMA-smoothed rate in MB/s; 0.0 when the candidate yielded nothing.
+    pub rate: f64,
+    pub truncated: bool,
+}
+
+impl SpeedSample {
+    /// A candidate that could not be measured at all.
+    const FAILED: Self = Self {
+        rate: 0.0,
+        truncated: false,
+    };
+}
+
+/// Build one finding per alive outcome, mark filtered rows, run the download
+/// phase when `speed` is set, and return the findings in rank order.
 pub fn finalize<'a>(
     outcomes: &'a [ProbeOutcome],
     opts: &'a ModuleOptions,
@@ -99,8 +129,13 @@ pub fn finalize<'a>(
 ) -> BoxFuture<'a, Result<Vec<Box<dyn ModuleFinding>>, ScanError>> {
     Box::pin(async move {
         let options = CdnOptions::try_from_options(opts)?;
-        let findings = collect(outcomes, &options);
-        let _ = cancel;
+        let mut findings = collect(outcomes, &options);
+        if options.speed {
+            let candidates = speed_candidates(&findings, &options);
+            let samples = measure_speeds(&candidates, &options, cancel).await;
+            apply_speed(&mut findings, &options, &samples);
+            findings.sort_by_key(|finding| (finding.rank.is_none(), finding.rank.unwrap_or(0)));
+        }
         Ok(findings
             .into_iter()
             .map(|finding| Box::new(finding) as Box<dyn ModuleFinding>)
@@ -108,19 +143,155 @@ pub fn finalize<'a>(
     })
 }
 
-/// Assign measured window rates (MB/s) to the first rankable findings.
+impl crate::CdnModule {
+    /// Download-test `candidates` and return their rates in MB/s, in order.
+    ///
+    /// Public because plan-time validation accepts only `https://` speed URLs,
+    /// so integration tests cannot reach this phase through `finalize` with a
+    /// plain-HTTP fixture server.
+    pub async fn measure_speeds(
+        candidates: &[(IpAddr, u16)],
+        options: &CdnOptions,
+        cancel: &CancellationToken,
+    ) -> Vec<SpeedSample> {
+        measure_speeds(candidates, options, cancel).await
+    }
+}
+
+/// Download-test each candidate through its own IP, in the same order.
 ///
-/// `findings` is expected in rank order. Rates below 0.01 MB/s mark the
+/// Sequential, CFST-style: callers pass candidates in ascending latency. A
+/// candidate that fails to connect, answers non-2xx, or averages below
+/// [`SPEED_FLOOR_MB_PER_S`] yields rate 0.0, which [`apply_speed`] turns into
+/// `origin-suspect`. Cancellation returns the samples measured so far.
+async fn measure_speeds(
+    candidates: &[(IpAddr, u16)],
+    options: &CdnOptions,
+    cancel: &CancellationToken,
+) -> Vec<SpeedSample> {
+    let Ok(url) = Url::parse(&options.speed_url) else {
+        return vec![SpeedSample::FAILED; candidates.len()];
+    };
+    let Some(host) = url.host_str() else {
+        return vec![SpeedSample::FAILED; candidates.len()];
+    };
+    let mut samples = Vec::with_capacity(candidates.len());
+    for &(ip, port) in candidates {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let sample = match pinned_client(host, SocketAddr::new(ip, port)) {
+            Ok(client) => download_rate(&client, &url, options, cancel).await,
+            Err(_) => SpeedSample::FAILED,
+        };
+        samples.push(sample);
+    }
+    samples
+}
+
+/// One candidate's download: byte count sampled every second and smoothed by
+/// [`ewma`], capped by `speed_time_s` plus a connect grace and by
+/// `speed_max_bytes`.
+async fn download_rate(
+    client: &reqwest::Client,
+    url: &Url,
+    options: &CdnOptions,
+    cancel: &CancellationToken,
+) -> SpeedSample {
+    let cap = Duration::from_secs(options.speed_time_s) + SPEED_CONNECT_GRACE;
+    let deadline = Instant::now().checked_add(cap);
+    let request = client.get(url.clone()).header("Connection", "close").send();
+    let mut response = tokio::select! {
+        _ = cancel.cancelled() => return SpeedSample::FAILED,
+        result = tokio::time::timeout(cap, request) => match result {
+            Ok(Ok(response)) => response,
+            _ => return SpeedSample::FAILED,
+        },
+    };
+    if !response.status().is_success() {
+        return SpeedSample::FAILED;
+    }
+
+    let mut total: u64 = 0;
+    let mut last_total: u64 = 0;
+    let mut last_sample = Instant::now();
+    let mut windows: Vec<f64> = Vec::new();
+    let mut ticker = tokio::time::interval(SPEED_SAMPLE);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ticker.tick().await;
+    let mut truncated = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => break,
+            _ = ticker.tick() => {
+                windows.push(rate_window(total - last_total, last_sample.elapsed()));
+                last_total = total;
+                last_sample = Instant::now();
+            }
+            chunk = response.chunk() => match chunk {
+                Ok(Some(bytes)) => {
+                    total += bytes.len() as u64;
+                    if total >= options.speed_max_bytes {
+                        truncated = true;
+                        break;
+                    }
+                }
+                _ => break,
+            },
+        }
+    }
+
+    // A download that ends inside the first second would otherwise score zero.
+    if total > last_total {
+        windows.push(rate_window(total - last_total, last_sample.elapsed()));
+    }
+    SpeedSample {
+        rate: ewma(&windows)
+            .filter(|rate| *rate >= SPEED_FLOOR_MB_PER_S)
+            .unwrap_or(0.0),
+        truncated,
+    }
+}
+
+fn rate_window(bytes: u64, elapsed: Duration) -> f64 {
+    if elapsed.is_zero() {
+        return 0.0;
+    }
+    bytes as f64 / elapsed.as_secs_f64() / BYTES_PER_MB
+}
+
+/// Unfiltered `ok` findings in rank order, capped exactly like [`apply_speed`]
+/// so the rate feed lines up with the findings that consume it.
+fn speed_candidates(findings: &[CdnFinding], o: &CdnOptions) -> Vec<(IpAddr, u16)> {
+    findings
+        .iter()
+        .filter(|finding| !finding.filtered && finding.status == "ok")
+        .take(o.speed_count.min(10))
+        .filter_map(|finding| finding.ip.parse().ok().map(|ip| (ip, finding.port)))
+        .collect()
+}
+
+/// Assign measured download results to the first rankable findings.
+///
+/// `findings` is expected in rank order. A rate below 0.01 MB/s marks the
 /// candidate origin-suspect and unranked. At most ten candidates are measured,
 /// and the pass stops once `speed_count` candidates meet `speed_min` when
 /// `speed_min > 0`.
-pub fn apply_speed(findings: &mut [CdnFinding], o: &CdnOptions, feed: &[f64]) {
+pub fn apply_speed(findings: &mut [CdnFinding], o: &CdnOptions, feed: &[SpeedSample]) {
     let limit = o.speed_count.min(10);
     if limit == 0 {
         return;
     }
     let floor = o.speed_min;
-    let mut rates = feed.iter().copied();
+    let mut samples = feed.iter().copied();
     let mut measured = 0usize;
     let mut met = 0usize;
     for finding in findings.iter_mut() {
@@ -130,19 +301,20 @@ pub fn apply_speed(findings: &mut [CdnFinding], o: &CdnOptions, feed: &[f64]) {
         if finding.filtered || finding.status != "ok" {
             continue;
         }
-        let Some(rate) = rates.next() else {
+        let Some(sample) = samples.next() else {
             break;
         };
         measured += 1;
-        if rate < 0.01 {
+        if sample.rate < 0.01 {
             finding.speed_mb_per_s = None;
             finding.status = "origin-suspect";
             finding.rank = None;
             continue;
         }
-        finding.speed_mb_per_s = Some(rate);
+        finding.speed_mb_per_s = Some(sample.rate);
+        finding.truncated = sample.truncated;
         finding.rank = rank_for(finding);
-        if floor > 0.0 && rate >= floor {
+        if floor > 0.0 && sample.rate >= floor {
             met += 1;
             if met >= o.speed_count {
                 break;
@@ -355,7 +527,15 @@ mod tests {
         assign_ranks(&mut findings);
         findings.sort_by_key(|f| (f.rank.is_none(), f.rank.unwrap_or(0)));
 
-        apply_speed(&mut findings, &o, &[2.0, 2.0, 2.0, 2.0]);
+        let sample = |rate: f64| SpeedSample {
+            rate,
+            truncated: false,
+        };
+        apply_speed(
+            &mut findings,
+            &o,
+            &[sample(2.0), sample(2.0), sample(2.0), sample(2.0)],
+        );
 
         let measured = findings
             .iter()

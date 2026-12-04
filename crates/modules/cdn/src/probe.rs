@@ -39,9 +39,14 @@ pub fn extract_colo(cf_ray: &str, server: Option<&str>) -> Option<String> {
     Some(colo.to_ascii_uppercase())
 }
 
-fn pinned_client(addr: SocketAddr) -> Result<reqwest::Client, reqwest::Error> {
+/// Client whose only DNS entry for `host` is `addr`, so every request reaches
+/// that exact edge IP. Redirects are not followed: a 3xx must not leave the pin.
+pub(crate) fn pinned_client(
+    host: &str,
+    addr: SocketAddr,
+) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
-        .resolve("speed.cloudflare.com", addr)
+        .resolve(host, addr)
         .redirect(Policy::none())
         .build()
 }
@@ -89,7 +94,11 @@ impl Probe for CdnProbe {
 
             // One client serves the warm-up and every try: building one loads the
             // TLS root store, which is wasted when repeated per try.
-            let client = if http { pinned_client(addr).ok() } else { None };
+            let client = if http {
+                pinned_client("speed.cloudflare.com", addr).ok()
+            } else {
+                None
+            };
 
             // Warm-up is excluded from the attempt record and its failure ignored.
             if http {
