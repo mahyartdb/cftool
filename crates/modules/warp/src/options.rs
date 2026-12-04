@@ -7,6 +7,8 @@ use cftool_core::options::{
 };
 use cftool_core::result::ColumnSpec;
 
+use crate::export::ConfigFormat;
+
 /// Port a pinned scan probes.
 pub const PINNED_PORT: u16 = 2408;
 
@@ -20,6 +22,20 @@ pub const PORTS_FULL: [u16; 54] = [
     3138, 3476, 3581, 3854, 4177, 4198, 4233, 4500, 5279, 5956, 7103, 7152, 7156, 7281, 7559, 8319,
     8742, 8854, 8886,
 ];
+
+/// Ports tried first in [`PortMode::Discovery`]: the four that answer most reliably.
+pub const PORTS_PRIMARY: [u16; 4] = [2408, 500, 1701, 4500];
+
+/// Discovery order: the primary four, then every remaining port of [`PORTS_FULL`].
+pub fn ports_discovery() -> Vec<u16> {
+    let mut ports = PORTS_PRIMARY.to_vec();
+    ports.extend(
+        PORTS_FULL
+            .into_iter()
+            .filter(|p| !PORTS_PRIMARY.contains(p)),
+    );
+    ports
+}
 
 /// Address pool a scan draws endpoints from.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -36,13 +52,46 @@ pub enum PoolMode {
 /// Which UDP ports a scan probes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PortMode {
-    /// Only [`PINNED_PORT`].
+    /// Primary four first, then the rest of [`PORTS_FULL`]; stops at the first answer.
     #[default]
+    Discovery,
+    /// Only [`PINNED_PORT`].
     Pinned,
     /// [`PORTS_STANDARD`].
     Standard,
     /// [`PORTS_FULL`].
     Full,
+}
+
+impl PortMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "discovery" => Some(Self::Discovery),
+            "pinned" => Some(Self::Pinned),
+            "standard" => Some(Self::Standard),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Discovery => "discovery",
+            Self::Pinned => "pinned",
+            Self::Standard => "standard",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// How a multi-port scan treats an address once one of its ports answers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SweepMode {
+    /// Keep the first port that answers and skip the address's remaining ports.
+    #[default]
+    First,
+    /// Report every answering port of an address as its own row.
+    Open,
 }
 
 /// Amount of masking noise sent before each probe.
@@ -83,8 +132,10 @@ pub fn noise_overhead_ms(preset: NoisePreset) -> u64 {
 pub fn resolved_default(key: &str) -> Option<&'static str> {
     match key {
         "pool" => Some("default"),
-        "port-mode" => Some("pinned"),
+        "port-mode" => Some("discovery"),
+        "sweep-ports" => Some("first"),
         "noise" => Some("light"),
+        "format" => Some("wg"),
         _ => None,
     }
 }
@@ -104,6 +155,10 @@ pub struct WarpOptions {
     pub enable_v6: bool,
     /// Which ports to probe.
     pub port_mode: PortMode,
+    /// A single port every address is probed on; overrides `port_mode`.
+    pub port: Option<u16>,
+    /// What happens to an address's remaining ports once one answers.
+    pub sweep: SweepMode,
     /// Per-probe timeout in milliseconds.
     pub timeout_per_probe_ms: u64,
     /// Maximum probes in flight.
@@ -116,6 +171,20 @@ pub struct WarpOptions {
     pub noise: NoisePreset,
     /// Overall scan budget in seconds.
     pub scan_timeout_secs: u64,
+    /// Run the tier-2 in-tunnel validation on the top findings.
+    pub validate: bool,
+    /// How many of the top endpoints tier 2 measures.
+    pub validate_count: usize,
+    /// Concurrent tier-2 tunnels.
+    pub tunnel_concurrency: usize,
+    /// Keep only findings whose colo is in this list; empty keeps all.
+    pub node: Vec<String>,
+    /// Keep only findings whose exit country is in this list; empty keeps all.
+    pub country: Vec<String>,
+    /// Drop findings whose colo is in this list; empty drops none.
+    pub exclude_node: Vec<String>,
+    /// Drop findings whose exit country is in this list; empty drops none.
+    pub exclude_country: Vec<String>,
 }
 
 impl WarpOptions {
@@ -143,25 +212,53 @@ impl WarpOptions {
             ));
         }
 
-        let sample_per_subnet = get_whole(opts, "sample-per-subnet", 256, 1, Some(256))? as u16;
+        let sample_per_subnet = get_whole(opts, "sample-per-subnet", 8, 1, Some(256))? as u16;
         let v6_samples = get_whole(opts, "v6-samples", 256, 1, Some(65_535))? as u16;
         let enable_v6 = get_bool(opts, "enable-v6", false)?;
-        let port_mode =
-            match get_text(opts, "port-mode", resolved_default("port-mode").unwrap())?.as_str() {
-                "pinned" => PortMode::Pinned,
-                "standard" => PortMode::Standard,
-                "full" => PortMode::Full,
-                other => {
-                    return Err(invalid(
-                        "port-mode",
-                        format!("unknown port mode {other:?}; expected pinned, standard or full"),
-                    ));
-                }
-            };
+        let port_mode = match get_text(opts, "port-mode", resolved_default("port-mode").unwrap())?
+            .as_str()
+        {
+            "discovery" => PortMode::Discovery,
+            "pinned" => PortMode::Pinned,
+            "standard" => PortMode::Standard,
+            "full" => PortMode::Full,
+            other => {
+                return Err(invalid(
+                    "port-mode",
+                    format!(
+                        "unknown port mode {other:?}; expected discovery, pinned, standard or full"
+                    ),
+                ));
+            }
+        };
+        let port = match opts.get("port") {
+            None => None,
+            Some(OptionValue::Number(_)) => {
+                Some(get_whole(opts, "port", 0, 1, Some(65_535))? as u16)
+            }
+            Some(_) => return Err(invalid("port", "expected a port number")),
+        };
+        let sweep = match get_text(
+            opts,
+            "sweep-ports",
+            resolved_default("sweep-ports").unwrap(),
+        )?
+        .as_str()
+        {
+            "first" => SweepMode::First,
+            "open" => SweepMode::Open,
+            other => {
+                return Err(invalid(
+                    "sweep-ports",
+                    format!("unknown sweep mode {other:?}; expected first or open"),
+                ));
+            }
+        };
         let timeout_per_probe_ms = get_whole(opts, "timeout-per-probe", 1_500, 200, Some(5_000))?;
         let concurrency = get_whole(opts, "concurrency", 512, 1, Some(4_096))? as usize;
-        let max_rtt_ms = get_whole(opts, "max-rtt", 400, 1, None)?;
-        let results = get_whole(opts, "results", 8, 1, None)? as usize;
+        let max_rtt_ms = get_whole(opts, "max-rtt", 2_000, 1, None)?;
+        let results = get_whole(opts, "results", 50, 1, None)? as usize;
+        let validate_count = get_whole(opts, "validate-count", 10, 1, Some(50))? as usize;
         let noise = match get_text(opts, "noise", resolved_default("noise").unwrap())?.as_str() {
             "off" => NoisePreset::Off,
             "light" => NoisePreset::Light,
@@ -174,6 +271,12 @@ impl WarpOptions {
             }
         };
         let scan_timeout_secs = get_whole(opts, "scan-timeout", 90, 1, None)?;
+        let validate = get_bool(opts, "validate", false)?;
+        let tunnel_concurrency = get_whole(opts, "tunnel-concurrency", 10, 1, Some(64))? as usize;
+        let node = get_list(opts, "node")?;
+        let country = get_list(opts, "country")?;
+        let exclude_node = get_list(opts, "exclude-node")?;
+        let exclude_country = get_list(opts, "exclude-country")?;
 
         Ok(Self {
             pool,
@@ -182,12 +285,21 @@ impl WarpOptions {
             v6_samples,
             enable_v6,
             port_mode,
+            port,
+            sweep,
             timeout_per_probe_ms,
             concurrency,
             max_rtt_ms,
             results,
             noise,
             scan_timeout_secs,
+            validate,
+            validate_count,
+            tunnel_concurrency,
+            node,
+            country,
+            exclude_node,
+            exclude_country,
         })
     }
 }
@@ -293,8 +405,8 @@ pub static OPTIONS_SPEC: OptionsSpec = OptionsSpec {
                 min: 1.0,
                 max: Some(256.0),
             },
-            default: OptionDefault::Static(OptionValue::Number(256.0)),
-            help: "Addresses sampled per /24 subnet (1-256).",
+            default: OptionDefault::Static(OptionValue::Number(8.0)),
+            help: "Addresses sampled per /24 subnet (1-256); 256 scans the whole /24.",
         },
         OptionSpec {
             key: "v6-samples",
@@ -314,10 +426,27 @@ pub static OPTIONS_SPEC: OptionsSpec = OptionsSpec {
         OptionSpec {
             key: "port-mode",
             kind: OptionKind::Enum {
-                variants: &["pinned", "standard", "full"],
+                variants: &["discovery", "pinned", "standard", "full"],
             },
             default: OptionDefault::ModuleResolved,
-            help: "UDP ports probed per endpoint: pinned, standard, or full.",
+            help: "UDP ports per endpoint: discovery (primary four, then all 54, stop at first answer), pinned (2408), standard (4), or full (54).",
+        },
+        OptionSpec {
+            key: "port",
+            kind: OptionKind::Number {
+                min: 1.0,
+                max: Some(65_535.0),
+            },
+            default: OptionDefault::ModuleResolved,
+            help: "Pin every endpoint to one UDP port; overrides port-mode.",
+        },
+        OptionSpec {
+            key: "sweep-ports",
+            kind: OptionKind::Enum {
+                variants: &["first", "open"],
+            },
+            default: OptionDefault::ModuleResolved,
+            help: "first: keep the first answering port per endpoint. open: report every answering port as its own row.",
         },
         OptionSpec {
             key: "timeout-per-probe",
@@ -343,8 +472,8 @@ pub static OPTIONS_SPEC: OptionsSpec = OptionsSpec {
                 min: 1.0,
                 max: None,
             },
-            default: OptionDefault::Static(OptionValue::Number(400.0)),
-            help: "Drop endpoints slower than this many milliseconds.",
+            default: OptionDefault::Static(OptionValue::Number(2_000.0)),
+            help: "Drop endpoints slower than this many milliseconds (2000 keeps everything that answers on a slow network; lower it to rank a healthy one).",
         },
         OptionSpec {
             key: "results",
@@ -352,8 +481,17 @@ pub static OPTIONS_SPEC: OptionsSpec = OptionsSpec {
                 min: 1.0,
                 max: None,
             },
-            default: OptionDefault::Static(OptionValue::Number(8.0)),
-            help: "Number of endpoints to report.",
+            default: OptionDefault::Static(OptionValue::Number(50.0)),
+            help: "Number of endpoints to report, best first; the rest are kept but hidden behind Show filtered.",
+        },
+        OptionSpec {
+            key: "validate-count",
+            kind: OptionKind::Number {
+                min: 1.0,
+                max: Some(50.0),
+            },
+            default: OptionDefault::Static(OptionValue::Number(10.0)),
+            help: "How many of the top endpoints tier 2 brings a tunnel up for (1-50).",
         },
         OptionSpec {
             key: "noise",
@@ -372,6 +510,45 @@ pub static OPTIONS_SPEC: OptionsSpec = OptionsSpec {
             default: OptionDefault::Static(OptionValue::Number(90.0)),
             help: "Overall scan budget in seconds.",
         },
+        OptionSpec {
+            key: "validate",
+            kind: OptionKind::Bool,
+            default: OptionDefault::Static(OptionValue::Bool(false)),
+            help: "Bring up a real tunnel to the top results: measures in-tunnel ping and loss, detects torn-down endpoints, and reads the exit colo and country.",
+        },
+        OptionSpec {
+            key: "tunnel-concurrency",
+            kind: OptionKind::Number {
+                min: 1.0,
+                max: Some(64.0),
+            },
+            default: OptionDefault::Static(OptionValue::Number(10.0)),
+            help: "Concurrent tier-2 tunnels (1-64).",
+        },
+        OptionSpec {
+            key: "node",
+            kind: OptionKind::List,
+            default: OptionDefault::ModuleResolved,
+            help: "Keep only these colos (IATA codes, comma separated); empty keeps all.",
+        },
+        OptionSpec {
+            key: "country",
+            kind: OptionKind::List,
+            default: OptionDefault::ModuleResolved,
+            help: "Keep only these exit countries (ISO codes, comma separated); empty keeps all.",
+        },
+        OptionSpec {
+            key: "exclude-node",
+            kind: OptionKind::List,
+            default: OptionDefault::ModuleResolved,
+            help: "Drop these colos (IATA codes, comma separated); empty drops none.",
+        },
+        OptionSpec {
+            key: "exclude-country",
+            kind: OptionKind::List,
+            default: OptionDefault::ModuleResolved,
+            help: "Drop these exit countries (ISO codes, comma separated); empty drops none.",
+        },
     ],
 };
 
@@ -386,6 +563,14 @@ pub static COLUMNS: &[ColumnSpec] = &[
         header: "RTT (ms)",
     },
     ColumnSpec {
+        key: "tun_rtt_ms",
+        header: "Tunnel RTT (ms)",
+    },
+    ColumnSpec {
+        key: "loss_pct",
+        header: "Loss %",
+    },
+    ColumnSpec {
         key: "status",
         header: "Status",
     },
@@ -398,13 +583,18 @@ pub static COLUMNS: &[ColumnSpec] = &[
         header: "Exit country",
     },
     ColumnSpec {
+        key: "node_location",
+        header: "Node location",
+    },
+    ColumnSpec {
         key: "noise_preset",
         header: "Noise preset",
     },
 ];
 
-/// `warp identity` subcommands.
-pub static IDENTITY_SUBCOMMANDS: &[SubcommandSpec] = &[
+/// Every subcommand the WARP module declares.
+pub static SUBCOMMANDS: &[SubcommandSpec] = &[
+    EXPORT_SUBCOMMAND,
     SubcommandSpec {
         name: "identity register",
         description: "Register a new WARP identity",
@@ -436,6 +626,54 @@ pub static IDENTITY_SUBCOMMANDS: &[SubcommandSpec] = &[
         args: &[],
     },
 ];
+
+/// The `warp identity` half of [`SUBCOMMANDS`].
+pub fn identity_subcommands() -> &'static [SubcommandSpec] {
+    &SUBCOMMANDS[1..]
+}
+
+/// `warp export`: a client config for one endpoint of the stored identity.
+pub static EXPORT_SUBCOMMAND: SubcommandSpec = SubcommandSpec {
+    name: "export",
+    description: "Render a client config for one endpoint (wg, awg, mihomo)",
+    args: &[
+        OptionSpec {
+            key: "endpoint",
+            kind: OptionKind::Text,
+            default: OptionDefault::ModuleResolved,
+            help: "Endpoint as ip:port",
+        },
+        OptionSpec {
+            key: "format",
+            kind: OptionKind::Enum {
+                variants: ConfigFormat::NAMES,
+            },
+            default: OptionDefault::ModuleResolved,
+            help: "Config format: wg, awg, or mihomo",
+        },
+        OptionSpec {
+            key: "awg",
+            kind: OptionKind::Bool,
+            default: OptionDefault::Static(OptionValue::Bool(false)),
+            help: "Use AmneziaWG junk parameters in the mihomo config",
+        },
+        OptionSpec {
+            key: "mtu",
+            kind: OptionKind::Number {
+                min: 576.0,
+                max: Some(1_500.0),
+            },
+            default: OptionDefault::Static(OptionValue::Number(1_280.0)),
+            help: "Tunnel MTU (576-1500)",
+        },
+        OptionSpec {
+            key: "out",
+            kind: OptionKind::Text,
+            default: OptionDefault::ModuleResolved,
+            help: "Write to this file instead of stdout",
+        },
+    ],
+};
 
 /// The identity dialog; the GUI renders it from these field specs.
 pub static IDENTITY_DIALOG: DialogSpec = DialogSpec {

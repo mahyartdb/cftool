@@ -5,8 +5,8 @@ use cftool_core::options::{ModuleOptions, OptionValue};
 use cftool_core::target::TargetPlan;
 
 use cftool_warp::{
-    API_VERSION, WarpError, build_plan, decode_key, default_plan_for_test, derive_wire_index,
-    lcg_walk24, parse_wgcf, registration_hint, registration_rejected,
+    API_VERSION, PORTS_PRIMARY, WarpError, build_plan, decode_key, default_plan_for_test,
+    derive_wire_index, lcg_walk24, parse_wgcf, registration_hint, registration_rejected,
 };
 
 fn opts(pairs: &[(&str, OptionValue)]) -> ModuleOptions {
@@ -84,21 +84,102 @@ fn t2_order_range_before_budget() {
 #[test]
 fn t3_default_plan_invariants() {
     let p: TargetPlan = default_plan_for_test();
-    assert_eq!(p.plan_endpoints, 3584);
-    assert_eq!(p.charged_packet_count, 25088);
+    // Discovery default: 14 pools x 8 addresses x 54 ports, light noise (7 packets).
+    assert_eq!(p.plan_endpoints, 112 * 54);
+    assert_eq!(p.charged_packet_count, 112 * 54 * 7);
+    assert!(
+        p.stop_on_first_answer,
+        "discovery stops at an address's first answer"
+    );
+    // Two target groups per address: 112 primary groups, then 112 extended.
+    assert_eq!(p.targets.len(), 112 * 2);
+    let primary = &p.targets[..112];
+    let extended = &p.targets[112..];
+    assert!(
+        primary.iter().all(|t| t.ports == PORTS_PRIMARY),
+        "every primary group is exactly the primary four, in order"
+    );
+    assert!(extended.iter().all(|t| t.ports.len() == 50));
+    assert!(
+        extended
+            .iter()
+            .all(|t| t.ports.iter().all(|p| !PORTS_PRIMARY.contains(p))),
+        "no extended group repeats a primary port"
+    );
+    // Each address appears once in each group, in the same order.
+    for (a, b) in primary.iter().zip(extended) {
+        assert_eq!(a.addr, b.addr);
+    }
+}
+
+/// Discovery must actually discover. The runner expands `targets` in order and
+/// dispatches under a semaphore, so if each address lists all 54 ports the
+/// first wave puts every port of the first ~9 addresses in flight before any
+/// answer comes back, and `stop_on_first_answer` has nothing left to stop. The
+/// plan therefore emits two target groups: the primary four for every address
+/// first, then the extended ports. Expanded in runner order, all primaries come
+/// before any extended port.
+#[test]
+fn t3_discovery_dispatches_every_primary_port_before_any_extended_one() {
+    let p: TargetPlan = default_plan_for_test();
+    let groups: Vec<bool> = p.targets.iter().map(|t| t.ports == PORTS_PRIMARY).collect();
+    // A primary group after the first extended one would be a primary port the
+    // runner dispatches late, which is the bug this guards against.
+    let first_extended = groups
+        .iter()
+        .position(|primary| !primary)
+        .expect("extended groups");
+    assert!(
+        groups[..first_extended].iter().all(|primary| *primary),
+        "every group before the first extended one is primary"
+    );
+    assert!(
+        groups[first_extended..].iter().all(|primary| !*primary),
+        "no primary group follows an extended one"
+    );
+    assert!(p.stop_on_first_answer);
+}
+
+#[test]
+fn t3_pinned_plan_is_single_port() {
+    let o = opts(&[("port-mode", OptionValue::Text("pinned".to_string()))]);
+    let p = build_plan(&o).expect("pinned plan builds");
+    assert_eq!(p.plan_endpoints, 112);
     assert!(!p.stop_on_first_answer);
+    assert!(p.targets.iter().all(|t| t.ports == vec![2408]));
+}
+
+#[test]
+fn t3_port_pin_overrides_port_mode() {
+    let o = opts(&[
+        ("port-mode", OptionValue::Text("full".to_string())),
+        ("port", OptionValue::Number(908.0)),
+    ]);
+    let p = build_plan(&o).expect("pinned-port plan builds");
+    assert_eq!(p.plan_endpoints, 112);
+    assert!(p.targets.iter().all(|t| t.ports == vec![908]));
+}
+
+#[test]
+fn t3_sweep_open_keeps_probing_after_an_answer() {
+    let o = opts(&[("sweep-ports", OptionValue::Text("open".to_string()))]);
+    let p = build_plan(&o).expect("open-sweep plan builds");
+    assert!(!p.stop_on_first_answer, "open reports every answering port");
 }
 
 #[test]
 fn t3_full_default_rejected() {
+    // Full over the whole /24s (3,584 addresses) breaches the packet ceiling
+    // and the timeout floor; it is opt-in via sample-per-subnet 256.
     let o = opts(&[
         ("port-mode", OptionValue::Text("full".to_string())),
         ("noise", OptionValue::Text("off".to_string())),
+        ("sample-per-subnet", OptionValue::Number(256.0)),
     ]);
     match build_plan(&o) {
         Err(ScanError::InvalidPlan(_)) => {}
-        Err(other) => panic!("full default must be rejected as InvalidPlan, got {other:?}"),
-        Ok(_) => panic!("full default breaches the packet ceiling and the timeout floor"),
+        Err(other) => panic!("full over every /24 must be rejected as InvalidPlan, got {other:?}"),
+        Ok(_) => panic!("full over every /24 breaches the packet ceiling and the timeout floor"),
     }
 }
 
@@ -216,7 +297,7 @@ fn t9_key_helpers() {
 #[test]
 fn t9_dialog_confirm_command_matches_its_fields() {
     let dialog = &cftool_warp::IDENTITY_DIALOG;
-    let commands: Vec<&str> = cftool_warp::IDENTITY_SUBCOMMANDS
+    let commands: Vec<&str> = cftool_warp::SUBCOMMANDS
         .iter()
         .map(|spec| spec.name)
         .collect();
@@ -226,7 +307,7 @@ fn t9_dialog_confirm_command_matches_its_fields() {
         dialog.confirm_command
     );
 
-    let args: Vec<&str> = cftool_warp::IDENTITY_SUBCOMMANDS
+    let args: Vec<&str> = cftool_warp::SUBCOMMANDS
         .iter()
         .find(|spec| spec.name == dialog.confirm_command)
         .expect("confirm command declared")

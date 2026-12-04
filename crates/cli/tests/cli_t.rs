@@ -2,7 +2,7 @@ use std::process::Command;
 
 use cftool_cli::build_cli;
 use cftool_core::module::ModuleRegistry;
-use cftool_core::options::{OptionValue, OptionsSpec};
+use cftool_core::options::{OptionDefault, OptionValue, OptionsSpec};
 
 fn registry() -> ModuleRegistry {
     let mut registry = ModuleRegistry::new();
@@ -100,9 +100,19 @@ fn unset_options_fall_back_to_static_defaults() {
 fn static_defaults_are_overridden() {
     let options = parse(&["cftool", "warp-scan", "--concurrency", "64"]);
     assert_eq!(options.get("concurrency"), Some(&OptionValue::Number(64.0)));
+    // Read the expected value from the declaration: this test is about an
+    // untouched option keeping whatever its default is, not about which number.
+    let declared = cftool_warp::OPTIONS_SPEC
+        .entries
+        .iter()
+        .find(|entry| entry.key == "results")
+        .expect("results is declared");
+    let OptionDefault::Static(default) = &declared.default else {
+        panic!("results has a static default");
+    };
     assert_eq!(
         options.get("results"),
-        Some(&OptionValue::Number(8.0)),
+        Some(default),
         "untouched options keep their default"
     );
 }

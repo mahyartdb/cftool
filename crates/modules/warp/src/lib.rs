@@ -1,11 +1,14 @@
 //! WARP endpoint scanner module for cftool.
 
+mod export;
 mod finding;
 mod identity;
+mod meta;
 mod options;
 mod plan;
 mod probe;
 mod registration;
+mod tunnel;
 
 use std::sync::Arc;
 
@@ -17,13 +20,15 @@ use cftool_core::result::{ColumnSpec, ModuleFinding};
 use cftool_core::target::TargetPlan;
 use tokio_util::sync::CancellationToken;
 
+pub use export::{AwgParams, ConfigFormat, ExportRequest, render as render_config};
 pub use finding::WarpFinding;
 pub use identity::{
     Identity, WarpError, delete_identity, load_identity, parse_wgcf, store_from_fields,
 };
 pub use options::{
-    COLUMNS, IDENTITY_DIALOG, IDENTITY_SUBCOMMANDS, NoisePreset, OPTIONS_SPEC, PINNED_PORT,
-    PORTS_FULL, PORTS_STANDARD, PoolMode, PortMode, WarpOptions, resolved_default,
+    COLUMNS, EXPORT_SUBCOMMAND, IDENTITY_DIALOG, NoisePreset, OPTIONS_SPEC, PINNED_PORT,
+    PORTS_FULL, PORTS_PRIMARY, PORTS_STANDARD, PoolMode, PortMode, SUBCOMMANDS, SweepMode,
+    WarpOptions, identity_subcommands, ports_discovery, resolved_default,
 };
 pub use plan::{Lcg, build_plan, default_plan_for_test, lcg_walk24, ports_for};
 pub use probe::{WarpProbe, classify_response, decode_key, derive_wire_index};
@@ -74,7 +79,7 @@ impl ScannerModule for WarpModule {
     }
 
     fn subcommands(&self) -> &[SubcommandSpec] {
-        IDENTITY_SUBCOMMANDS
+        SUBCOMMANDS
     }
 
     fn run_command(
@@ -136,6 +141,78 @@ impl ScannerModule for WarpModule {
                 "identity show" => {
                     identity::load_identity()?;
                     Ok(())
+                }
+                "export" => {
+                    let text = |key: &'static str,
+                                fallback: Option<&'static str>|
+                     -> Result<String, ScanError> {
+                        match (args.get(key), fallback) {
+                            (Some(cftool_core::options::OptionValue::Text(value)), _) => {
+                                Ok(value.clone())
+                            }
+                            (None, Some(default)) => Ok(default.to_string()),
+                            (None, None) => Err(ScanError::OptionsInvalid {
+                                key: key.to_string(),
+                                reason: format!(
+                                    "{key} is required: e.g. --endpoint 162.159.192.1:2408"
+                                ),
+                            }),
+                            (Some(_), _) => Err(ScanError::OptionsInvalid {
+                                key: key.to_string(),
+                                reason: "expected text".into(),
+                            }),
+                        }
+                    };
+                    let endpoint: std::net::SocketAddr =
+                        text("endpoint", None)?
+                            .parse()
+                            .map_err(|_| ScanError::OptionsInvalid {
+                                key: "endpoint".into(),
+                                reason: "expected ip:port, e.g. 162.159.192.1:2408".into(),
+                            })?;
+                    let format = ConfigFormat::parse(&text("format", resolved_default("format"))?)
+                        .ok_or_else(|| ScanError::OptionsInvalid {
+                            key: "format".into(),
+                            reason: format!("expected one of {}", ConfigFormat::NAMES.join(", ")),
+                        })?;
+                    let awg = matches!(
+                        args.get("awg"),
+                        Some(cftool_core::options::OptionValue::Bool(true))
+                    );
+                    let mtu = match args.get("mtu") {
+                        None => 1_280,
+                        Some(cftool_core::options::OptionValue::Number(value))
+                            if (576.0..=1_500.0).contains(value) =>
+                        {
+                            *value as u16
+                        }
+                        Some(_) => {
+                            return Err(ScanError::OptionsInvalid {
+                                key: "mtu".into(),
+                                reason: "expected a number from 576 to 1500".into(),
+                            });
+                        }
+                    };
+                    let config = render_config(
+                        format,
+                        &ExportRequest {
+                            identity: &identity::load_identity()?,
+                            endpoint,
+                            mtu,
+                            awg: awg.then_some(AwgParams::DEFAULT),
+                        },
+                    )?;
+                    match args.get("out") {
+                        Some(cftool_core::options::OptionValue::Text(path)) => {
+                            std::fs::write(path, config).map_err(|e| {
+                                ScanError::InvalidPlan(format!("cannot write {}: {e}", path))
+                            })
+                        }
+                        _ => {
+                            println!("{config}");
+                            Ok(())
+                        }
+                    }
                 }
                 other => Err(ScanError::OptionsInvalid {
                     key: "command".into(),

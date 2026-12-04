@@ -254,6 +254,36 @@ fn dead_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cftool_core::target::ProbeTarget;
+    use tokio_util::sync::CancellationToken;
+
+    /// The tier-1 control for the tunnel's live test: the same identity and
+    /// endpoint, through the handshake path the scanner already trusts.
+    #[tokio::test]
+    #[ignore = "live: sends a real handshake to Cloudflare; needs a registered identity"]
+    async fn live_handshake_against_engage_endpoint() {
+        let identity = crate::identity::load_identity().expect("a registered identity on disk");
+        let probe = WarpProbe::new(&identity, NoisePreset::Off, Duration::from_secs(3));
+        let outcome = probe
+            .probe(
+                ProbeTarget {
+                    addr: "162.159.192.1".parse().expect("address"),
+                    port: 2408,
+                },
+                ProbeBudget {
+                    per_attempt_timeout: Duration::from_secs(3),
+                    max_attempts: 1,
+                    overhead: Duration::ZERO,
+                    cancel: CancellationToken::new(),
+                },
+            )
+            .await;
+        eprintln!("{outcome:#?}");
+        assert!(
+            outcome.is_alive(),
+            "tier-1 handshake got no answer: {outcome:#?}"
+        );
+    }
 
     #[test]
     fn response_index_rule() {
