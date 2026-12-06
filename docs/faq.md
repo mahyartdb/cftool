@@ -75,19 +75,22 @@ Yes. MIT licensed, with no telemetry, no accounts and no paid tiers.
 
 ## Known limitations
 
-These are real gaps in the current release. They are tracked in the [issue tracker](https://github.com/mahyartdb/cftool/issues).
+These are real gaps in the current release. Each one is tracked as a linked issue.
 
-- **The CLI shows no progress during a scan.** A default scan is silent for up to 90 seconds, then prints the table.
-- **`--quiet` does nothing.**
-- **`cftool warp identity show` prints nothing.** It exits `0` if an identity is stored and `3` if not.
-- **`cdn-scan --mode http` is refused unless you pass `--attempts 1`.**
-- **Config files are not validated.** A mistyped option name is silently ignored, and `cftool config init` writes a template whose example keys are not real option names.
-- **The config file does not set defaults for options that already have one,** such as `concurrency` and `scan-timeout`. It works for options you would otherwise leave unset.
-- **`--speed-max-bytes` limits each download, not the whole scan.** Ten addresses at the default can transfer several gigabytes.
-- **The desktop app cannot export results as CSV or JSON,** has no settings screen, and shows results only when a scan ends.
-- **The desktop app's identity dialog closes if it rejects your keys,** instead of showing the error beside the form. The reason appears in the notice line under the header.
+- **The CLI shows no progress during a scan.** A default scan is silent for up to 90 seconds, then prints the table. [#16](https://github.com/mahyartdb/cftool/issues/16)
+- **`--quiet` does nothing.** [#15](https://github.com/mahyartdb/cftool/issues/15)
+- **`cftool warp identity show` prints nothing.** It exits `0` if an identity is stored and `3` if not. [#14](https://github.com/mahyartdb/cftool/issues/14)
+- **`cdn-scan --mode http` is refused unless you pass `--attempts 1`.** [#13](https://github.com/mahyartdb/cftool/issues/13)
+- **Config files are not validated.** A mistyped option name is silently ignored, and `cftool config init` writes a template whose example keys are not real option names. [#17](https://github.com/mahyartdb/cftool/issues/17)
+- **The config file does not set defaults for options that already have one,** such as `concurrency` and `scan-timeout`. It works for options you would otherwise leave unset. [#17](https://github.com/mahyartdb/cftool/issues/17)
+- **`--speed-max-bytes` limits each download, not the whole scan.** Ten addresses at the default can transfer several gigabytes. [#18](https://github.com/mahyartdb/cftool/issues/18)
+- **The desktop app cannot export results as CSV or JSON,** has no settings screen, and shows results only when a scan ends. [#22](https://github.com/mahyartdb/cftool/issues/22)
+- **The desktop app's identity dialog closes if it rejects your keys,** instead of showing the error beside the form. The reason appears in the notice line under the header. [#21](https://github.com/mahyartdb/cftool/issues/21)
 - **There is no package manager install** — no Homebrew, winget or apt package yet.
 - **Rust's package index lists a `cftool-gui` crate.** It is a leftover from an early release and is not updated. Get the app from [GitHub releases](https://github.com/mahyartdb/cftool/releases).
+- **With `--validate`, an endpoint whose tunnel failed reports `0` loss** instead of none. [#20](https://github.com/mahyartdb/cftool/issues/20)
+- **When one address answers on two ports, a cookie reply beats a timed one,** hiding the measured endpoint. [#19](https://github.com/mahyartdb/cftool/issues/19)
+- **Switching scanner in the app discards the results you were looking at.** [#22](https://github.com/mahyartdb/cftool/issues/22)
 - **The macOS app is not notarized.**
 
 ## Legal
