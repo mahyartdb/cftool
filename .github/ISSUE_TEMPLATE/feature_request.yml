@@ -1,0 +1,43 @@
+name: Feature request
+description: A new capability or a change you would like to see.
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        cftool stays small on purpose: it scans Cloudflare's own published ranges and nothing else. Requests to scan arbitrary networks, evade rate limits or add abuse features will be closed.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do, and why does cftool not let you today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What you would like cftool to do. A flag name, a GUI control, a config format — whatever you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other tools or workarounds you tried, and why they fall short.
+  - type: dropdown
+    id: module
+    attributes:
+      label: Which part
+      options:
+        - WARP scanner
+        - CDN scanner
+        - Config export
+        - Identity
+        - CLI
+        - GUI
+        - Docs
+        - Other
+    validations:
+      required: true

@@ -1,0 +1,66 @@
+name: Bug report
+description: Something in cftool behaves wrong or crashes.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to file this. A few things before you start:
+
+        - **Never paste your `identity.json`, a private key, or an unmasked client config.** Mask keys before posting.
+        - Questions are better asked in [Discussions](https://github.com/mahyartdb/cftool/discussions).
+  - type: input
+    id: version
+    attributes:
+      label: cftool version
+      description: Output of `cftool --version`, or the version shown on the release you downloaded.
+      placeholder: "cftool 0.1.0-beta.3"
+    validations:
+      required: true
+  - type: dropdown
+    id: frontend
+    attributes:
+      label: Frontend
+      options:
+        - CLI (`cftool`)
+        - GUI (`cftool-gui`)
+        - Both
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command or steps to reproduce
+      description: The exact command, or the clicks, that trigger the problem.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: Paste the full error text. Re-run the CLI with `--verbose` for more detail.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else
+      description: Network conditions (VPN, proxy, IPv6), an antivirus that might interfere, screenshots of the GUI.

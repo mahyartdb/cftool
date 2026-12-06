@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or usage help
+    url: https://github.com/mahyartdb/cftool/discussions/categories/q-a
+    about: Ask how to use an option or interpret a result in Discussions.
+  - name: Security vulnerability
+    url: https://github.com/mahyartdb/cftool/security/advisories/new
+    about: Report privately. Do not open a public issue for a vulnerability.
+  - name: Documentation
+    url: https://mahyartdb.github.io/cftool/
+    about: Read the install guide, CLI reference and module docs.
