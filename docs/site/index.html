@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>cftool — find the fastest Cloudflare WARP endpoints and CDN edges</title>
+  <meta name="description" content="Free, open-source scanner for Cloudflare WARP endpoints and CDN edge IPs. Real WireGuard handshakes, in-tunnel validation, config export. CLI and desktop GUI for Windows, macOS and Linux.">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="cftool — Cloudflare WARP and CDN endpoint scanner">
+  <meta property="og:description" content="Find the fastest healthy Cloudflare WARP endpoint or CDN edge for your network. Real handshakes, in-tunnel validation, ready-to-import configs.">
+  <meta property="og:url" content="https://mahyartdb.github.io/cftool/">
+  <meta name="twitter:card" content="summary">
+</head>
+<body>
+  <header class="site-header">
+    <nav class="wrap nav" aria-label="Main">
+      <a class="brand" href="./"><img src="favicon.svg" alt="" width="22" height="22"> cftool</a>
+      <ul class="nav-links">
+        <li><a href="docs/getting-started/">Get started</a></li>
+        <li><a href="docs/cli/">CLI reference</a></li>
+        <li><a href="docs/warp/">WARP scanner</a></li>
+        <li><a href="docs/cdn/">CDN scanner</a></li>
+        <li><a href="https://github.com/mahyartdb/cftool" class="nav-github">GitHub<span class="arrow" aria-hidden="true">↗</span></a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero wrap">
+      <p class="eyebrow">Free and open source · MIT · Windows, macOS, Linux</p>
+      <h1>Find the fastest Cloudflare endpoint for <em>your</em> network.</h1>
+      <p class="lede">cftool scans Cloudflare's own WARP endpoint pools and CDN edge IPs with real handshakes, ranks what answers, proves the winners with a live tunnel, and hands you a config you can import.</p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/mahyartdb/cftool/releases/latest">Download cftool</a>
+        <a class="btn btn-ghost" href="docs/getting-started/">Read the docs</a>
+      </div>
+      <p class="cta-note">Pre-release software. See the <a href="docs/getting-started/#install">install guide</a> and <a href="https://github.com/mahyartdb/cftool/releases">releases</a>.</p>
+      <figure class="hero-shot">
+        <img src="img/gui-warp.png" alt="The cftool desktop app after a WARP scan: a form of scan options above a results table of endpoints with their round-trip times" width="1306" height="1113" fetchpriority="high">
+        <figcaption>The desktop app after a WARP scan. Results never leave your machine.</figcaption>
+      </figure>
+    </section>
+
+    <section class="wrap features">
+      <h2 class="visually-hidden">What cftool does</h2>
+      <div class="feature-grid">
+        <article class="feature">
+          <h3>Real handshakes, not pings</h3>
+          <p>A ping proves a server exists. cftool completes a WireGuard handshake with each WARP endpoint, so what it reports actually accepts your identity.</p>
+        </article>
+        <article class="feature">
+          <h3>Proves it with a tunnel</h3>
+          <p>Turn on validation and cftool brings up a real tunnel to the top endpoints, measures in-tunnel latency and loss, and flags endpoints that die mid-test.</p>
+        </article>
+        <article class="feature">
+          <h3>Config export built in</h3>
+          <p>One command turns any result into a WireGuard, AmneziaWG or mihomo config, with your registered identity already in it.</p>
+        </article>
+        <article class="feature">
+          <h3>Two scanners, one engine</h3>
+          <p>WARP endpoints and CDN edge IPs share the same probe engine, the same output formats and the same limits. Learn one, know both.</p>
+        </article>
+        <article class="feature">
+          <h3>CLI and GUI, same results</h3>
+          <p>Script it with JSON and CSV output, or click through the same options in the desktop app. Both call the same core.</p>
+        </article>
+        <article class="feature">
+          <h3>Stays inside its lane</h3>
+          <p>cftool only ever probes Cloudflare's own published ranges, under a hard packet budget. No arbitrary scanning, no rate-limit evasion.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="wrap split">
+      <div class="split-text">
+        <h2>From scan to imported config in four commands.</h2>
+        <p>Register an identity, scan, export. Nothing goes through any third-party service.</p>
+        <ol class="steps">
+          <li><strong>Register</strong> a WARP identity with Cloudflare's own registration API.</li>
+          <li><strong>Scan</strong> the endpoint pools and rank what answers.</li>
+          <li><strong>Validate</strong> the top endpoints with a real tunnel.</li>
+          <li><strong>Export</strong> the winner as a config your client already understands.</li>
+        </ol>
+      </div>
+      <div class="split-demo">
+        <pre class="terminal" tabindex="0"><code><span class="t-prompt">$</span> cftool warp identity register
+<span class="t-muted"># one request to Cloudflare, identity stored locally</span>
+
+<span class="t-prompt">$</span> cftool warp-scan --validate
+<span class="t-prompt">$</span> cftool warp export --endpoint 162.159.192.1:2408 --format wg</code></pre>
+      </div>
+    </section>
+
+    <section class="wrap install" id="install">
+      <h2>Install</h2>
+      <ul class="install-list">
+        <li><strong>Prebuilt binaries</strong> — take the archive for your operating system from the <a href="https://github.com/mahyartdb/cftool/releases/latest">latest release</a>, unpack it, and run <code>cftool</code> or <code>cftool-gui</code>. Every archive holds both.</li>
+        <li><strong>From source</strong> — <code>cargo install cftool</code> builds the command-line tool. It needs Rust 1.97 or newer.</li>
+        <li><strong>Verify</strong> — check your download against the release's <code>SHA256SUMS</code> before you run it.</li>
+      </ul>
+      <p>Package managers are not available yet. <a href="docs/getting-started/#install">Full install guide</a>.</p>
+    </section>
+
+    <section class="wrap cta-final">
+      <h2>Open source, and staying that way.</h2>
+      <p>Built for the networks where Cloudflare is slow or blocked. Read the code, file an issue, or send a pull request.</p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/mahyartdb/cftool">View source on GitHub</a>
+        <a class="btn btn-ghost" href="docs/contributing/">Contribute</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-grid">
+      <div class="footer-brand">
+        <p class="brand"><img src="favicon.svg" alt="" width="18" height="18"> cftool</p>
+        <p>A Cloudflare WARP and CDN endpoint scanner.</p>
+      </div>
+      <ul>
+        <li><a href="docs/getting-started/">Get started</a></li>
+        <li><a href="docs/cli/">CLI reference</a></li>
+        <li><a href="docs/warp/">WARP scanner</a></li>
+        <li><a href="docs/cdn/">CDN scanner</a></li>
+      </ul>
+      <ul>
+        <li><a href="docs/gui/">Desktop app</a></li>
+        <li><a href="docs/configuration/">Configuration</a></li>
+        <li><a href="docs/faq/">FAQ</a></li>
+        <li><a href="docs/contributing/">Contributing</a></li>
+      </ul>
+      <ul>
+        <li><a href="https://github.com/mahyartdb/cftool/releases">Releases</a></li>
+        <li><a href="https://github.com/mahyartdb/cftool/blob/main/CHANGELOG.md">Changelog</a></li>
+        <li><a href="https://github.com/mahyartdb/cftool/security/policy">Security</a></li>
+        <li><a href="https://github.com/mahyartdb/cftool/tree/main/docs/specs">Design specs</a></li>
+      </ul>
+    </div>
+    <p class="wrap foot-legal">Released under the <a href="https://github.com/mahyartdb/cftool/blob/main/LICENSE">MIT License</a>. cftool is not affiliated with Cloudflare. Cloudflare and WARP are trademarks of Cloudflare, Inc.</p>
+  </footer>
+</body>
+</html>

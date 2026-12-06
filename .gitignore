@@ -10,6 +10,10 @@ crates/gui/ui/node_modules/
 crates/gui/ui/dist/
 crates/gui/gen/
 
+# Site pages generated from docs/*.md by docs/site/build.py
+/_site/
+__pycache__/
+
 # Local credentials and configuration
 identity.json
 cftool.toml
