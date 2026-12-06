@@ -130,7 +130,8 @@ were present in `0f2840a`.
    `confirm()` falls through to `onClose()`; the reason appears only in the
    notice line behind the closed dialog.
 9. `npm run typecheck` fails (see above).
-10. `anyhow` is declared as a dependency in all four crates and used in none;
+10. `anyhow` is declared as a dependency in four of the five crates (all but
+    `cftool-gui`) and used in none;
     `cftool_core::result::GenerationId` is dead code. Neither is a defect in
     behaviour; both are leftovers.
 

@@ -466,7 +466,7 @@ The config file is `cftool.toml` in the platform config dir (`dirs::config_dir()
 
 ## 8. Error model
 
-- `ScanError`: typed enum at the core/module boundary, `thiserror`-derived: `InvalidPlan`, `AllowlistViolation`, `OptionsInvalid { .. }`, `Network { .. }`, `Cancelled`, `BudgetExhausted`, `Busy`, `ResultLaneOverflow { capacity }`, `Internal { .. }`, `IdentityMissing`, `RegistrationRejected { status, api_version }`. No frontend converts it to `anyhow` — `anyhow` is a declared dependency of every crate but is not used in any source file — and there is no error-chain printing.
+- `ScanError`: typed enum at the core/module boundary, `thiserror`-derived: `InvalidPlan`, `AllowlistViolation`, `OptionsInvalid { .. }`, `Network { .. }`, `Cancelled`, `BudgetExhausted`, `Busy`, `ResultLaneOverflow { capacity }`, `Internal { .. }`, `IdentityMissing`, `RegistrationRejected { status, api_version }`. No frontend converts it to `anyhow` — `anyhow` is a declared dependency of `cftool-core`, `cftool-warp`, `cftool-cdn` and `cftool` (not `cftool-gui`) but is not used in any source file — and there is no error-chain printing.
 - **Exit codes (authoritative — `04-cli.md` §6 is the CLI's copy of this table):**
 
   | `ScanError` | Exit code |
