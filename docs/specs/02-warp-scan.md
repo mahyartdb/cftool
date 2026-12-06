@@ -1,389 +1,267 @@
 # cftool — warp-scan Module Spec
 
-- Status: Draft v1 (spec phase)
-- Date: 2026-11-16
+- Status: Shipped (0.1.0-beta.3)
+- Date: 2026-12-05
 - Depends on: `00-vision.md`, `01-architecture.md`
 - Evidence base: `docs/research/scanner-landscape.md` §2.1–§2.5, §2.7, §4–§5 (source-verified claims carry the same file citations there)
 
 ## 1. Purpose
 
-`warp-scan` probes Cloudflare WARP endpoint pools with real WireGuard Noise_IKpsk2 handshake initiations from a legitimately registered WARP identity, ranks live endpoints by measured handshake RTT, and (tier 2, post-v1 — §7) validates finalists in-tunnel so filtered networks don't report endpoints that die after one handshake.
+`warp-scan` probes Cloudflare WARP endpoint pools with real WireGuard Noise_IKpsk2 handshake initiations from a registered WARP identity, ranks live endpoints by measured handshake RTT, and — when `--validate` is on — brings up a real userspace tunnel to the top endpoints so filtered networks do not report endpoints that die after one handshake. The module also owns the WARP identity (register, import, store, show) and renders ready-to-import client configs for a chosen endpoint.
 
-The naive-probe lesson is load-bearing: WARP servers silently drop initiation packets whose MAC1 doesn't match a registered key, and MAC1-only probes "always find 0 endpoints" (research §2.3). Every design below follows from that.
+The naive-probe lesson is load-bearing: WARP servers silently drop initiation packets whose MAC1 does not match a registered key, and MAC1-only probes "always find 0 endpoints" (research §2.3). Every design below follows from that.
+
+Units (`01-architecture.md` §3): an **address** is one plan unit, an **endpoint** is `(address, port)`, a **probe** is one endpoint's measurement (here: exactly one attempt), a **finding** is one alive endpoint.
 
 ## 2. Target model
 
-### 2.1 Endpoint pools (bundled default)
+### 2.1 Endpoint pools
 
-This table is the single source for pool CIDRs; §2.2, §6, and §9 cite it and do not restate addresses.
+`WARP_V4_POOLS` and `WARP_V6_POOLS` in `cftool_core::ranges` are the single source; `plan.rs` parses them at plan time. The module declares `RangePolicy::WarpEndpointPools`, so core validates every plan address against this list and nothing else.
 
-| Pool | Size | Note | Source |
-| --- | --- | --- | --- |
-| `162.159.192.0/24` | 256 v4 | canonical (engage resolves to .1) | warp-plus `WarpPrefixes()`, warpscout `poolsV4` |
-| `162.159.195.0/24` | 256 v4 | | warp-plus `WarpPrefixes()`, warpscout `poolsV4` |
-| `188.114.96.0/24` … `188.114.99.0/24` | 4 × 256 v4 | | warp-plus `WarpPrefixes()`, warpscout `poolsV4` |
-| `8.6.112.0/24`, `8.34.70.0/24`, `8.34.146.0/24`, `8.35.211.0/24`, `8.39.125.0/24`, `8.39.204.0/24`, `8.39.214.0/24`, `8.47.69.0/24` | 8 × 256 v4 | newer 8.x pools | warpscout `poolsV4` |
-| `2606:4700:d0::/48`, `2606:4700:d1::/48` | 2 × 256 sampled v6 | | warpscout `poolsV4` (`expandV6`) |
+| Pool | Size | Note |
+| --- | --- | --- |
+| `162.159.192.0/24`, `162.159.195.0/24` | 2 × 256 v4 | canonical (the registered endpoint is `engage.cloudflareclient.com:2408`, which resolves into this range) |
+| `188.114.96.0/24` … `188.114.99.0/24` | 4 × 256 v4 | contiguous /22 |
+| `8.6.112.0/24`, `8.34.70.0/24`, `8.34.146.0/24`, `8.35.211.0/24`, `8.39.125.0/24`, `8.39.204.0/24`, `8.39.214.0/24`, `8.47.69.0/24` | 8 × 256 v4 | newer 8.x pools, absent from the published CDN list |
+| `2606:4700:d0::/48`, `2606:4700:d1::/48` | 2 /48 v6 | sampled only |
 
-Totals: 14 IPv4 /24s = 3,584 addresses; 2 IPv6 /48s = 512 sampled addresses at the default `v6-samples` 256.
+Totals: 14 IPv4 /24s = 3,584 addresses; `pool = classic` uses the first six (`CLASSIC_POOLS`), the warp-plus set.
 
-The 14 IPv4 /24s are fully enumerated by default (256 addresses each) = 3,584 IPv4 addresses. The two IPv6 /48s are **sampled** (256 addresses each, random tail — warpscout `expandV6`; full /48 enumeration is 2^80 addresses and must never be attempted). IPv6 is off by default (`enable-v6`, §6), so the default plan is IPv4-only; the single default plan-size statement and the v6 arithmetic live in §6.
+### 2.2 Sampling
 
-### 2.2 Sampling and enumeration order
+- **Per /24:** `sample-per-subnet` (1–256, default **8**) host addresses drawn by a full-period LCG (`Lcg`, `a = 77`, `c = 1`, modulus 256 — Hull-Dobell) seeded from `WALK_SEED`, a per-pool salt and the /24 base. The walk visits every host byte exactly once per period, so 256 enumerates the whole /24 and no address repeats. A custom CIDR wider than /24 is walked /24 by /24 (`sample_v4_cidr`); one narrower is filtered to its addresses.
+- **Per /48 v6:** `enable-v6` adds `v6-samples` (1–65,535, default 256, floor 64 when v6 is on) random addresses per pool as prefix + random bytes from octet 6 onward, deduplicated against the whole plan (`append_v6_addresses`). A /48 holds 2^80 addresses; full enumeration is never attempted.- **Custom CIDR input** (`--cidr`, resolves `pool` to `custom`): IPv4 only. Each CIDR must parse, have prefix length ≥ 20, and be fully contained in `RangePolicy::WarpEndpointPools` (`parse_custom_cidrs`, checked in that order). `RangePolicy::PublishedCdn` is not accepted: only endpoint pools answer handshakes. Accepted: `188.114.96.0/22`, `162.159.192.0/24`. Rejected with `AllowlistViolation`: `104.16.0.0/13` (published CDN, not an endpoint pool), `188.114.96.0/21` and `/19` (wider than the widest contiguous run), `162.159.192.0/16`, and any IPv6 CIDR (`2606:4700:d0::/48`) — the message names that v6 endpoints come only from `WARP_V6_POOLS`. `pool = custom` with no `cidr` is `OptionsInvalid`.
 
-- Per /24: `--sample-per-subnet` (default 256 = the whole /24, §6) selects how many distinct addresses are emitted. A full-period LCG walk per subnet (Hull-Dobell-satisfying parameters, warp-plus `ipscanner/iterator/iterator.go`) covers the full /24 period exactly once, so the walk is deterministic-shuffled, non-repeating, and never materializes the IP list; the planner emits the first N distinct addresses. Subnet visit order is shuffled once per scan.
-- /48 v6 pools: `--v6-samples` random addresses per pool (default 256, §6), generated as prefix + random tail, deduplicated.
-- Custom CIDR input (opt-in via `--cidr`): core validates every address against `RangePolicy::WarpEndpointPools`, the module's declared policy inside the Cloudflare-owned gate (`01-architecture.md` §6). **`--cidr` accepts IPv4 CIDRs only in v1:** an IPv6 custom CIDR is rejected with the typed range error (`AllowlistViolation`) whose message names that v1 has no custom IPv6 input — the containment rule is written against the superset's IPv4 members, the two IPv6 /48s are sampled-only, and an IPv6 `--cidr` would have no defined interaction with either the per-/24 `sample-per-subnet` walk or the per-/48 `v6-samples`. One rule, over the IPv4 CIDRs v1 accepts: **a custom CIDR must be fully contained in the endpoint-pool superset of §2.1 and have IPv4 prefix length ≥ 20** (warpscout `targetMinBitsV4` = 20). `RangePolicy::PublishedCdn` is **not** accepted here, because only endpoint pools answer handshakes (research §2.1; warp-plus overrides its own `DefaultCFRanges` for the same reason). Accepted: `188.114.96.0/22` (the superset's widest contiguous run) and `162.159.192.0/24`. Rejected: `188.114.96.0/21` (too wide — a /21 is never contained in the superset), a /19, a /16, and any published-CDN CIDR.
+**Known defect — `--enable-v6` is silently skipped on a host without IPv6.** `build_plan` calls `v6_available()` (a `TcpListener::bind("[::]:0")` probe) and simply omits the v6 addresses when it fails; no `Log` event and no error explains that the plan is IPv4-only. The `v6_samples >= 64` check still fires first, so an invalid option is reported, but a valid one on an IPv4-only host is a no-op.
 
 ## 3. Ports
 
-Units used from here on: an **address** is one plan unit — a network address the module tests; an **endpoint** is `(address, port)`, the probe unit; a **probe** is one endpoint's measurement = 1..=4 **attempts**, and warp's probe makes exactly one; a **finding** is one alive endpoint (§8).
-
-| Mode | Ports | Default |
+| `port-mode` | Ports | Default |
 | --- | --- | --- |
-| `pinned` | 2408 only | ✓ |
-| `standard` | 500, 1701, 2408, 4500 | |
-| `full` | the canonical 54-port list (research §2.2, verified against warp-plus `WarpPorts()`) | |
+| `discovery` | primary four `2408, 500, 1701, 4500` first, then the other 50 of the 54-port list in a per-address shuffled order; stops at the first answer | ✓ |
+| `pinned` | `2408` (`PINNED_PORT`) | |
+| `standard` | `500, 1701, 2408, 4500` (`PORTS_STANDARD`) | |
+| `full` | the canonical 54-port list (`PORTS_FULL`, research §2.2, verified against warp-plus `WarpPorts()`), per-address shuffled; stops at the first answer | |
 
-The canonical list has **54 entries**. Research §2.2's "55/56-port list" heading is a stale label — the list enumerated under it has 54 — and every count, budget and packet charge in this spec assumes 54. `2408` and the standard four are members of it.
-
-The plan carries per-address port lists (`ScanTarget { addr, ports }`) and `stop_on_first_answer`; the runner expands addresses × ports into endpoints. `pinned` emits one port per address and `standard` all four, so `standard` probes each address on four endpoints — four endpoints, hence four probes — and keeps going after an answer: one address answering on 500 and 2408 yields two findings (§8). `full` emits up to 54 ports per address in LCG-shuffled order and sets `stop_on_first_answer`, so once one of an address's endpoints answers the runner skips that address's remaining ports (warpscout's port-discovery strategy, adapted).
-
-The charged count (§6) is the worst case, not a promise: it charges every port of every address, and the packets actually sent are fewer wherever `stop_on_first_answer` truncates an address's port sequence. `--port-mode full` multiplies the endpoint count — and therefore the charge — by 54 over `pinned`; it is opt-in, and §6's invariants reject any full-port plan that exceeds the packet ceiling or cannot finish inside `scan-timeout`.
-
-## 4. The probe (tier 1)
-
-One probe = one WireGuard Noise_IKpsk2 initiation → response/cookie exchange against the registered identity's keys, using **boringtun 0.7.1**'s `noise` module. `Tunn::new(static_private, peer_static_public, preshared_key, keepalive, index, rate_limiter)` builds the tunnel with `preshared_key = None`, `persistent_keepalive = None` and `rate_limiter = None`: WARP carries no PSK, and a non-`None` PSK is a silent trap — the responder cannot derive the same key, so every initiation fails to authenticate and the probe sees silence or at most a cookie reply, never a type-2 response, and the scan reports all-dead with no error to point at. Keepalive is `None` because the probe opens no session, and the limiter is `None` because boringtun then installs its own default peer-handshake limiter, which only the `decapsulate` path this probe never drives would consult. The probe emits the initiation with the direct entry point `Tunn::format_handshake_initiation(dst, force_resend)` (boringtun 0.7.1 rustdoc, `noise::Tunn::format_handshake_initiation`): a 148-byte type-1 message whose MAC1 is keyed with `"mac1----"` + the peer's static public key. `force_resend` is the retry lever **within** an attempt — `false` for the attempt's first send; `true` sends a fresh initiation even when a handshake is already in progress, which is exactly what re-sending after a timed-out attempt needs. `Tunn::encapsulate()` is not this entry point: it emits an initiation only through its no-session fallback path (it queues a payload and then calls the formatter), so a handshake-only probe using it would tie the send to a payload cftool does not have. cftool does not hand-roll the initiation bytes — the library owns the Noise construction, the TAI64N timestamp and MAC1, and cftool supplies the sender index as a `Tunn::new` argument (`index: u32`; not the wire value — §4 step 4). The destination buffer must be at least 148 bytes: the formatter writes the full 148-byte type-1 message, the same "no less than 148 bytes" buffer contract `Tunn::encapsulate` documents as its panic note (boringtun 0.7.1).
-
-Message types are the WireGuard wire format, not this spec's invention: initiation `1` (148 bytes), handshake response `2` (92 bytes), cookie reply `3` (64 bytes). A 92-byte read buffer covers both reply kinds; the type byte decides how many of the read bytes are valid.
-
-Steps per probe — one endpoint (warp-plus `initiateHandshake()` model, research §2.3):
-
-1. **Noise session init** per probe (cheap; keys are static).
-2. **Warmup/noise phase** (default `light`; `--noise off` disables the preset's NOISE datagrams only — the warm-up datagram is always sent; presets and overrides in §6): before the initiation the probe sends one warm-up datagram (40–100 bytes, probe-shaped) followed by the preset's noise packets. The warm-up datagram is charged separately in the packet budget as `warmups_per_probe = 1` and is never disabled by `--noise off`; the preset's packets are charged as `noise_datagrams_per_probe` (0 / 5 / 50). The `off` preset therefore charges 2 packets per endpoint (1 attempt + 1 warm-up). Rationale: DPI middleboxes on hostile networks drop cold-burst WireGuard handshakes; this is the community's countermeasure, exposed as a first-class option rather than a hidden trick.
-3. **Send initiation:** the 148-byte type-1 message (`0x01`) written by `Tunn::format_handshake_initiation(dst, force_resend)`. v1 sends EXACTLY ONE initiation per probe, so `force_resend` is always `false`; a timed-out attempt ends the probe as `Dead { reason: Timeout }` and is never re-sent, because a re-send would emit a second, uncounted 148-byte datagram and break the 250,000-packet ceiling. (`force_resend = true` is reserved for a future multi-attempt mode.) The local sender index is cftool's choice and has no protocol requirement — cftool picks it and passes it to `Tunn::new(..., index, ...)` (not the wire value — §4 step 4); warp-plus's fixed index 28 is its own choice, and cftool does not need to match it. The TAI64N timestamp and MAC1 (keyed with `"mac1----"` + the responder static public key) are part of the same library output.
-4. **Await reply:** read up to 92 bytes with the per-probe timeout and hand them to **`Tunn::parse_incoming_packet(src)`** — boringtun 0.7.1's response-side entry point, the counterpart of the initiation formatter — which yields `Packet::HandshakeResponse` for a type-2 message or `Packet::PacketCookieReply` for a type-3 one. `parse_incoming_packet` is **parse-only** — it reads the layout and performs **no** cryptographic check. The public verifying path is **`Tunn::decapsulate(src_addr: Option<IpAddr>, src: &[u8], dst: &mut [u8]) -> TunnResult`** — the only public route to the handshake's `receive_handshake_response`, where the AEAD open happens; `handle_verified_packet` is crate-private and not reachable from cftool. This probe does **not** drive `decapsulate`, so it classifies with `parse_incoming_packet` and must not claim to have decrypted anything. The type byte and length decide the outcome:
-   - **Type 2 (`0x02`) handshake response, exactly 92 bytes:** sender index = bytes 4..8 (the responder's own index), receiver index = bytes 8..12 (**our** index, echoed back), encrypted ephemeral = bytes 12..44, encrypted nothing = bytes 44..60, MAC1 = bytes 60..76 and MAC2 = bytes 76..92 (the two MACs occupy the 32-byte region 60..92). The probe **MUST** check that the **receiver** index equals the sender index the initiation carried in bytes 4..8 — the sole comparison source is those 4 bytes of the initiation the probe itself sent, which it knows exactly — because the responder echoes the initiator's index there; the sender index belongs to the responder and is **not** compared. The `index` argument passed to `Tunn::new` is **not** that wire value: boringtun transforms it (stores `index << 8`, then increments the low byte before the first send), so the first initiation's bytes 4..8 carry `(index << 8) + 1`; comparing a response against the constructor argument mismatches on every endpoint and classifies the whole scan `Dead { reason: DeadReason::ParseFailure }` with no error to point at. Acceptance rule: **92 bytes, type 2, receiver index == ours** → `Alive { rtt: Some(handshake_rtt), detail: AliveDetail { kind: AliveKind::Type2Response, facts: {} } }`, RTT = initiation-send → valid-response time. A reply that fails the length, type or receiver-index check is not ours: `Dead { reason: DeadReason::ParseFailure }`, never alive. What a type-2 response **does** prove is the responder's static key: the server decrypts the initiation's encrypted_static only after validating MAC1 against that key, and it answers with a type-2 response — rather than a cookie or silence — only when that succeeded.
-   - **Type 3 (`0x03`) cookie reply, exactly 64 bytes:** the endpoint is up and rate-limiting us → `Alive { rtt: None, detail: AliveDetail { kind: AliveKind::Cookie, facts: {} } }`; surfaced in output, unranked (§8). A cookie reply proves only that the endpoint answered — never the responder's static key — and it carries no handshake timing.
-5. **Outcome and attempt record.** The probe returns the shared `ProbeOutcome { target, verdict, attempts: AttemptRecord, started_at }`, whose `AttemptRecord { tries_made, tries_succeeded, try_rtts_us }` (`01-architecture.md` §3.2) carries its per-attempt results. warp's values: one try per probe, so `tries_made = 1`; `tries_succeeded` is 1 when that try produced an answer (a type-2 response or a type-3 cookie reply) and 0 otherwise, and `try_rtts_us` holds the handshake RTT for a type-2 try — a cookie reply is alive but carries no handshake timing. Those counts feed loss and mean-RTT only: **liveness is the verdict**, and a probe is alive iff `verdict` is `Alive` — never derived from `tries_succeeded`. The verdict mapping is exactly: a type-2 response → `Alive { rtt: Some(handshake_rtt), detail: AliveDetail { kind: AliveKind::Type2Response, facts: {} } }`; a type-3 cookie reply → `Alive { rtt: None, detail: AliveDetail { kind: AliveKind::Cookie, facts: {} } }` (alive, no timing, unranked, §8); a timeout, an unreachable endpoint or a parse failure → `Dead { reason: DeadReason::Timeout | Unreachable | ParseFailure }`. A probe cancelled mid-flight is `Dead { reason: DeadReason::Cancelled }` even if an earlier try had succeeded — the cancellation wins — and it is counted dead, never a finding (the token travels in `ProbeBudget`, `01-architecture.md` §5). warp has no `Filtered` verdict: filtering is the post-probe `max-rtt`/top-N step, marked on a finding by `is_filtered()` (§8).
-
-**Responder static key.** MAC1 is keyed with `"mac1----"` + the responder's static public key. For WARP that key is the WARP peer key returned by the registration/device-config response (`config.peers[].public_key`), alongside the endpoint the identity uses (`config.peers[].endpoint`) — the same two fields wgcf's profile generator reads (`cmd/generate/generate.go:54`). It is server-issued and may rotate, so it is stored in the identity file (§5) with the rest of the registration response — never compiled in. The value commonly seen in older wgcf-generated profiles and third-party configs is a historical constant: it MUST be re-verified against a live registration before use and must not be hardcoded on trust. A stale or wrong key yields silence or cookie replies only, never a type-2 response; T4 is the live check.
-
-### 4.1 Why per-probe handshake state is safe
-
-Each probe builds its own ephemeral handshake state from the static identity keys; no cross-probe state is shared, so bounded concurrency cannot corrupt sessions. The identity itself is process-level state (§5).
-
-## 5. Identity bootstrap
-
-Probes need a registered WARP identity (Curve25519 keypair + the registration Cloudflare's API returns when the official client registers). cftool v1:
-
-**Registration contract** (verified against ViRb3/wgcf master, 2026-11-16; TLS evidence in `docs/research/warp-registration-tls.md`; isolated in one function — `06-qa.md` risk (e)):
-
-| Item | Value |
-| --- | --- |
-| Method + path | `POST https://api.cloudflareclient.com/v0a5641/reg` |
-| Headers | `User-Agent: 1.1.1.1/6.38.9-5641 (Android 16.0.0)`, `CF-Client-Version: a-6.38.9-5641`, `Content-Type: application/json; charset=UTF-8`, `Connection: Keep-Alive`, and no `Accept` header — sent verbatim, as upstream does |
-| TLS profile | TLS 1.2 pinned as both minimum and maximum; HTTP/1.1 only, ALPN `http/1.1`; cipher suites exactly `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384` (0xC02C) and `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` (0xC030) |
-| Response fields used | `config.peers[].public_key` (responder static key, §4), `config.peers[].endpoint`, and `config.client_id` (base64; its 3 decoded bytes are WARP's `reserved` client id) — read from the response, never assumed; the P1 spike re-confirms this field path against a live 2xx body |
-| Body (JSON) | Exactly these fields: `fcm_token: ""`, `install_id: ""` (both populated by Firebase in the Android app), `key` (the Curve25519 public key, standard base64 — Key encoding row), `locale: "en_US"`, `model` (device model string), `tos` (registration timestamp), `serial_number: ""` (required by the API), `os_version: "16.0.0"`, `key_type: "curve25519"`, `tunnel_type: "wireguard"`. No other field is sent. |
-| Key encoding | The 32-byte Curve25519 public key in standard base64, padded — the same encoding WireGuard configs use |
-
-The body is wgcf master's `RegisterRequest` (`cloudflare/api.go:235-252`; `openapi/model_register_request.go`, generated for the WARP Android API contract of version 6.38.9, build 5641). Its required fields are `fcm_token`, `install_id`, `key`, `locale` and `serial_number`; the remaining five above are optional in the model and sent with the fixed values shown.
-
-- **One build constant.** The URL version segment (`v0a5641`), the `User-Agent` (`1.1.1.1/6.38.9-5641 (Android 16.0.0)`) and `CF-Client-Version` (`a-6.38.9-5641`) all carry the same build number (`5641`); derive all three from one constant so a version bump cannot leave them inconsistent. The values above were re-verified against ViRb3/wgcf master on 2026-11-16 (`cloudflare/api.go:25,31,32`); research §2.7's `v0a884`/`okhttp` pair is outdated and is cited for the technique only.
-- **API version is a moving target.** `v0a5641` is the verified value at spec time. The version segment is a config value (default `v0a5641`) derived from the single build constant above; a **404** reports `RegistrationRejected { status, api_version }` with the "Cloudflare may have changed the API version" hint, never a generic transport error. Re-verify the default at build time.
-- **TLS profile — verified; whether it is *required* is not.** The profile the registration presents is known and fixed: TLS 1.2 pinned as both minimum and maximum, exactly the two AES-256-GCM suites `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384` (0xC02C) and `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` (0xC030), ALPN `http/1.1`, HTTP/1.1 only (wgcf master; `docs/research/warp-registration-tls.md` §1, §4). Whether a **stock** Rust ClientHello is refused is **unverified**: wgcf's Go client used stock `crypto/tls` for years and registered successfully, and the September 2026 failures were **429**s whose cause was never isolated — the fix changed API version, headers and TLS in one commit (`warp-registration-tls.md` §2). This spec therefore does not assert that a stock hello will be refused.
-- **Strategy — simplest stack first, and the primary path must clear the toolchain floor.** The P1 spike (`06-qa.md` risk (e); `warp-registration-tls.md` §5) tries `reqwest` 0.13.5 + `rustls` with TLS 1.2 pinned through the non-deprecated builder methods `tls_version_min(tls::Version::TLS_1_2)` / `tls_version_max(tls::Version::TLS_1_2)` — the `min_tls_version` / `max_tls_version` spellings in `warp-registration-tls.md` §5 are `#[deprecated]` on 0.13.5 and would fail the workspace's `clippy -- -D warnings` gate — `.http1_only()`, and `tls_backend_preconfigured` to inject a rustls `ClientConfig` whose provider carries only the two suites above and whose `alpn_protocols` is `[b"http/1.1"]`. The fallback, paid for only if the spike fails, is a ClientHello-impersonating client — `wreq` 0.16.3 on BoringSSL with a `TlsOptions` that also fixes extension order, curves, sigalgs and GREASE — behind the **same** `register()` seam, so the swap is one module and no caller changes. The fallback is not available everywhere the primary path is: `wreq` 0.16.3 declares MSRV 1.98, above this workspace's Rust floor, so it exists only on a newer toolchain — the primary path must succeed on the floor, and raising the floor for the fallback is a separate decision, not a spike outcome.
-- **Status mapping — one pure function, which is the test seam.** `RegistrationRejected { status, api_version }` is the single error variant for a non-2xx registration, and every status→hint decision is made by the pure function `registration_rejected(status: u16, api_version: &str) -> RegistrationRejected` — it returns `RegistrationRejected { status, api_version }` and selects the hint text from the status and version alone, touching no transport, clock or identity state, so T6 calls it directly and no HTTP seam is needed; that a live server actually returns these statuses is proved only by the P1 spike (risk (e), `06-qa.md`). `status` has three meanings: **404** → API version drift (the build constant is stale; the hint says Cloudflare may have changed the API version); **403** (observed as Cloudflare error `1020`) → fingerprint/policy rejection (the hint names the TLS profile, phrased "likely" until the spike confirms the hypothesis); **429** → rate-limited (the hint says try again later, and registration is never retried in a loop). The 403/`1020` reading is a **hypothesis, not a documented fact**: it comes from wgcf 2.2.32's historical code comment ("Match app's TLS config or API will reject us with code 403 error 1020"), and the rejection actually reproduced in 2026 was a **429** (wgcf issue #626) — no 403/`1020` was observed. The P1 spike must confirm the fingerprint diagnosis; until it does, the 403 error text says "likely fingerprint/policy rejection" rather than asserting it, and a 429 is never evidence of a fingerprint mismatch (`docs/research/warp-registration-tls.md` §6–§7). Any other non-2xx carries its status under the same variant, distinct from a transport failure.
-- **No identity, no scan — and the gate runs last.** With no registered identity, `plan()` returns `ScanError::IdentityMissing` before any address is generated or socket opened; the CLI prints the remedy `cftool warp identity register`; the GUI shows the same remedy with a "Register identity…" action. The module never auto-registers silently — registration is always one explicit user action. The identity check is the **last** step of `plan()`, in the order options → range → budget → identity: option validation (`OptionsInvalid`), then range-policy validation (`AllowlistViolation`, §2.2), then the plan/budget checks (`InvalidPlan`, §6), then the gate — `01-architecture.md` §3's validation order plus the identity gate. That ordering is load-bearing: `cftool warp-scan --cidr 192.0.2.0/31` must fail on the allowlist (`04-cli.md` §8 T2) even on a machine that has never registered, not report `IdentityMissing`, and a plan that breaches the packet ceiling reports `InvalidPlan` whatever the identity state.
-- **Mock identity and scripted probes (tests).** The scripted identity is **warp's, not core's**: `cftool-warp` provides it — its `mock` cargo feature enables the scripted-identity loader — because the identity artifact and the `IdentityMissing` gate belong to this module, while `cftool-core` supplies only the scripted probe source. The loader needs no network, so the identity gate is satisfied under `--mock` and tests run with `--features mock`; `04-cli.md` §8 T2/T3 and `05-gui.md` §7 G5 are executable hermetically on a machine that has never registered. A supplied probe script **replaces the plan's target set** — the script's targets are what runs, not §2.1's addresses — so `totals.probed` equals the script's target count.
-- **Storage:** `identity.json` under the config dir (0600 on unix; user-profile ACL on Windows). Fields: private key, the WARP peer public key and endpoint from the registration response (`config.peers[]`, §4), and the reserved bytes — the 3 decoded bytes of `config.client_id`, recorded for tier 2's data plane (§7) and not needed by handshake-only probes.
-- **Import — the recovery path when registration is refused.** `cftool warp identity import <file>` reads a WGCF-format config — private key, peer public key, endpoint, reserved bytes — and writes it to `identity.json`, with no network call. An identity generated elsewhere therefore still scans when registration is refused (429, `1020`, or API drift, above). Import only — there is no export (Vision N2) — and the GUI's identity dialog offers the same action beside `Register identity…` (`05-gui.md` §3.3).
-- **Commands and dialog are declared, never named by a frontend.** The module declares `identity register` (with `--force` in its declared args), `identity import` (with the file path in its declared args), `identity show` (no declared args) and the `identity` dialog through the shared metadata — `SubcommandSpec { name, args: &'static [OptionSpec], .. }` consumed by the trait's `run_command(id, args, cancel)`, and `DialogSpec { id, title, fields, confirm_command }` (`01-architecture.md` §5) — so both frontends dispatch on the declared id/name alone, neither frontend names this module's command or dialog surface, and Vision S4's four-edit removal still compiles both frontends.
-- Freshness: identities don't expire for scanning purposes; `--force` re-registers; failures surface the HTTP status and the mapping above.
-- **Ethical note (Vision P4):** this is the same registration the official client performs, with a legitimately generated keypair — the same packets the official app sends, to endpoints Cloudflare publishes for client use. No automation beyond one registration per user action. The tool carries the community's non-affiliation + ToS notice in `--help` and the GUI About dialog.
-
-## 6. Options
-
-| Option | Type | Default | Notes |
-| --- | --- | --- | --- |
-| `pool` | enum | `default` | `default` (all §2.1 rows) / `classic` (the six warp-plus v4 /24s of §2.1) / `custom` |
-| `cidr` | list<cidr> | — | `custom` only; IPv4 CIDRs only — an IPv6 `--cidr` is a typed range error (`AllowlistViolation`, §2.2); `RangePolicy::WarpEndpointPools` + ≥ /20 (§2.2). Supplying `--cidr` RESOLVES `pool` to `custom` (it is not a conflicting-option error — `cftool warp-scan --cidr 192.0.2.0/31` must reach the range check, `04-cli.md` §8 T2); `pool=custom` with no `cidr` is a typed option error (an empty plan is meaningless) |
-| `sample-per-subnet` | int | 256 | 1–256; 256 = the whole /24 |
-| `v6-samples` | int | 256 | per /48; floor 64 when v6 is enabled |
-| `enable-v6` | bool | false | adds 2 × `v6-samples` addresses; requires OS v6 connectivity — the planner probes it and Log-explains disabling when absent |
-| `port-mode` | enum | `pinned` | `pinned` (1 port) / `standard` (4) / `full` (54); §3 |
-| `timeout-per-probe` | ms | 1500 | handshake wait per attempt (`per_attempt_timeout`); floor 200, ceiling 5000 |
-| `concurrency` | int | 512 | UDP probes; hard ceiling 4096 (`01-architecture.md` §9) |
-| `max-rtt` | ms | 400 | finding filter (warp-plus `MaxDesirableRTT`): slower RTT-ranked findings are not retained |
-| `results` | int | 8 | ranked findings retained, top-N by `sort_rank` (warp-plus `IPQueueSize`); unranked cookie findings are listed in addition (§8) |
-| `noise` | enum | `light` | `off`/`light`/`heavy`, presets below |
-| `scan-timeout` | s | 90 | wall-clock ceiling (Vision S2) |
-
-**Noise presets** (default `light`; `--noise off` disables; size/delay/count overrides sit on top of a preset):
-
-| Preset | Count | Packet size | Spacing | Source |
-| --- | --- | --- | --- | --- |
-| `light` | 5 | 50–100 bytes | 1–5 ms | BPB-Warp-Scanner profile (research §2.3) |
-| `heavy` | 20–50 | 40–100 bytes | 80–150 ms | warp-plus `initiateHandshake()` (research §2.3) |
-
-**Default plan.** One statement for the whole spec: with all defaults and `enable-v6` off, the plan is 14 × 256 = **3,584 IPv4 addresses** on one pinned port → **3,584 endpoints** (3,584 probes, `charged_packet_count` = 3,584 × (1 + 1 + 5) = **25,088 packets**). Enabling IPv6 adds 2 × 256 = 512 sampled addresses → **4,096 addresses / 4,096 endpoints / 28,672 charged packets**. §2.1 and §9 T5 use this plan.
-
-**`results` and `max-rtt` never shorten the plan.** The scan always runs the full plan — predictable duration, matching the 90 s ceiling — and `results` is the number of findings retained (top-N by `sort_rank`). warp-plus stops early once its queue fills; cftool deliberately does not (research §2.4). `max-rtt` is a finding filter: an RTT-ranked endpoint above 400 ms is not retained and the scan still completes. Cookie-challenged findings carry no RTT; they are kept in addition to `results`, outside the RTT ranking (§4, §8).
-
-**Invariants** (validated at plan time; violation = `ScanError::InvalidPlan`, nothing probed — except `concurrency`'s ceiling split, whose core half is a runner-construction backstop, below):
-
-- `charged_packet_count` = endpoints × (`attempts_per_probe` + `warmups_per_probe` + `noise_datagrams_per_probe`) — one field, one formula (`01-architecture.md` §5). The runner expands the plan's `ScanTarget { addr, ports }` lists into endpoints (§3); warp's probe makes 1 attempt — one initiation, never re-sent (§4 step 3) — and charges 1 warm-up, and `noise_datagrams_per_probe` is the preset's datagram count (0 `off`, 5 `light`, 50 `heavy` at worst) — a per-probe charge of 2 / 7 / 52. Because v1 never re-sends, every datagram the probe emits is inside that charge. `pinned`/`light` = 3,584 × (1 + 1 + 5) = **25,088 packets**; `pinned`/`heavy` = 3,584 × (1 + 1 + 50) = **186,368**; `full`/`heavy` = 3,584 × 54 × 52 = **10,063,872**. The field is carried in the plan, never recomputed by consumers.
-- `charged_packet_count` ≤ 250,000 packets per scan (`01-architecture.md` §9; Vision §3.1). The ceiling counts datagrams, not measurements, and that is what bounds `full` at the default address count: 3,584 addresses × 54 ports = 193,536 endpoints charge 193,536 × (1 + 1) = **387,072** packets even with `--noise off`, **1,354,752** at the default `light` and **10,063,872** at `heavy` — `InvalidPlan` naming the count and the ceiling. A smaller plan fits both invariants: `--cidr 188.114.96.0/24` is 256 addresses → 256 × 54 = 13,824 endpoints → 13,824 × 7 = **96,768** packets at `full`/`light`, inside the 250,000 ceiling, and its floor is 1 address-wave (256 addresses, all inside the 512 concurrency) × 54 ports × 1.525 s ≈ **82 s**, inside 90 s.
-- `plan_endpoints` ≤ 64,512 endpoints (65,536 result-lane events minus the 1,024-event control/log allowance, `01-architecture.md` §9). The result lane carries one `Result` per endpoint plus the `Started`, `Phase`, `Log` and `Done` control events, and a full lane aborts the scan with `ScanError::ResultLaneOverflow` (exit 6, `01-architecture.md` §3.1), so a plan above 64,512 is `ScanError::InvalidPlan` (exit 3) whose message names the computed endpoint count, the 64,512 bound and the 1,024-event allowance; `ResultLaneOverflow` stays the runtime backstop for a count that slipped past `plan()`, never the intended path for a plan the bound can refuse. A plan at exactly 65,536 endpoints is already over the line before the scan emits its first `Log`. This bound is independent of the packet ceiling and the timeout floor: `--sample-per-subnet 100 --port-mode full --noise off --scan-timeout 300` is 14 × 100 = 1,400 addresses × 54 ports = **75,600 endpoints** — 75,600 × (1 + 1 + 0) = **151,200 charged packets** (inside 250,000) and a floor of ceil(1,400 / 512) = 3 address-waves × 54 ports × 1.5 s = **243 s** (inside 300 s), so every other invariant passes and only this one rejects it; left unvalidated it would stream ~75.6k `Result` events into the 65,536-event lane and abort mid-scan.
-- `scan-timeout` ≥ ceil(`addresses` / `concurrency`) × `ports-per-address` × `per_probe_timeout`, where `per_probe_timeout` is the probe's total cap in the probe time model (`01-architecture.md` §5): `overhead + max_attempts × per_attempt_timeout`. warp's probe makes exactly one attempt, so its `overhead` is the noise preset's delay and `per_probe_timeout` = noise delay + 1 × `timeout-per-probe` (default 1.5 s): `off` 1.5 s, `light` ≈ 1.525 s (25 ms + 1.5 s), `heavy` 9 s (7.5 s + 1.5 s). The floor is **per address**, which is a conservative upper bound on the scan's wall-clock; concurrency itself is measured in ENDPOINTS (a permit per in-flight endpoint, `01-architecture.md` §3), so one address's several ports are NOT serialized behind a single permit — `stop_on_first_answer` is checked before dispatching an address's remaining ports, so a multi-port address never exceeds its share of the ≤ 512 in-flight endpoints. `full`'s port sequence stops at the first answer (§3), so the charged count is a deliberate worst case — and that worst case is why `full` at defaults is infeasible: ceil(3,584 / 512) = 7 address-waves × 54 ports × 1.525 s ≈ **576 s** (378 endpoint-waves) > 90 s, a second, independent rejection on top of the packet ceiling above: the floor alone needs ≈576 s, and even a `scan-timeout` raised past it leaves the plan rejected by the ceiling. The error names the violated numbers and, for the floor, the minimum `scan-timeout`.
-- `concurrency` ∈ 1..=4096, one owner per ceiling: the MODULE owns its declared ceiling through option validation — warp declares 4,096, so `plan()`'s option step rejects a value above 4,096 as `ScanError::OptionsInvalid` (exit 1), never `InvalidPlan` — and CORE's 4,096 is a runner-construction BACKSTOP returning `ScanError::InvalidPlan` (exit 3) before any probe opens (`01-architecture.md` §5, §9), not a plan-time concurrency check. A warp value above 4,096 therefore never reaches core's backstop, which exists for any module that declares a ceiling above 4,096 or omits one.
-- `v6-samples` ≥ 64 when `enable-v6` (protects RTT stats).
-- `noise = heavy` charges up to 50 datagrams **and** up to `count-max` × `delay-max` = 50 × 150 ms = 7.5 s of delay per probe — one preset, two costs, so the packet charge and the floor agree. In the probe time model the per-probe cost becomes `per_probe_timeout` = 7.5 s overhead + 1 × 1.5 s = 9 s, and the packet term 52: `pinned`/`heavy` needs 7 address-waves × 1 port × 9 s = 63 s and 186,368 packets — inside both ceilings; `standard`/`heavy` needs 7 × 4 × 9 s = 252 s and 745,472 packets — rejected on both. `light` charges 5 datagrams and adds ≤ 25 ms (5 × 5 ms): `per_probe_timeout` ≈ 1.525 s, so `pinned`/`light` is 7 × 1 × 1.525 s ≈ **10.7 s**, still far inside 90 s — the delay is small but it is counted, never rounded away.
-
-**Timing.** Defaults (3,584 endpoints, 512 concurrency, `per_probe_timeout` ≈ 1.525 s): the worst case is bounded by ≈ 10.7 s (7 address-waves × the 1.525 s per-probe cap); the typical case is far lower, since a probe that answers quickly never consumes its full cap. The 90 s `scan-timeout` remains the hard ceiling — Vision S2 with headroom.
-
-## 7. Tier 2: in-tunnel validation (post-v1, not in v1)
-
-**Status: post-v1 (not in v1).** Nothing in this section ships in v1. It is the full design for a later release, carried here so the tier-1 output model accommodates it (the `colo`/`exit_country` columns, §8) and so the spike has a target. It enters a release only after a named spike exits — wintun availability and elevation on Windows, tunnel bring-up, in-tunnel ping, and the colo/country fetch proven end to end — **and** behind its own cargo feature gate, so a plain build carries no TUN driver, no elevation path and no in-tunnel HTTP client. The phase reports `Tier2Outcome { Skipped { reason }, Completed, Failed { reason } }`; a skip surfaces as one `ScanEvent::Log` plus the finding rows (tier-2 fields stay `null`) and leaves the tier-1 findings otherwise unchanged.
-
-Handshake-alive ≠ usable on filtered networks (warpscout's core lesson; UMBRA v3.8: "a TCP connect was never proof of an endpoint"). Tier 2 runs *after* tier-1 ranking, only on the top `results` endpoints:
-
-1. **Precondition — tunnel availability.** A userspace WireGuard tunnel on Windows needs a TUN driver (wintun) and an elevated process. Note that boringtun 0.7.1's `device` module is unix-only — it ships no Windows TUN path — so the Windows tunnel is additional integration work the tier-2 spike must prove, not something the library provides. The module checks TUN availability and elevation before the phase starts. If either is missing, tier 2 is **skipped** (`Tier2Outcome::Skipped { reason }`) with an explicit `Log` event ("tier 2 skipped: wintun/elevation required") and the tier-1 findings stand unchanged — a missing privilege never fails the scan.
-2. **Tunnel bring-up:** boringtun userspace tunnel to the candidate endpoint with the registered identity (including its stored `reserved` bytes, which WARP's data plane requires), MTU 1280 — the value Cloudflare's own client ships (wgcf's profile template sets `MTU = 1280`; 1420 is WireGuard's generic IPv4 default and is not what WARP profiles use; re-verify at build time). Allowed IPs are the measurement scope only: `1.1.1.1/32` plus the v4 /32s of `speed.cloudflare.com`, resolved by the system resolver *before* the tunnel starts and pinned into the HTTP client for the meta fetch. The tunnel is a measurement harness with single-destination routing, not a general data path (Vision N1); every other destination bypasses it.
-3. **In-tunnel ping:** `1.1.1.1` with a 10-echo burst; compute loss + RTT.
-4. **Tail-loss check:** an endpoint whose burst shows ≥3 consecutive losses at the tail is flagged `torn-down` (DPI kill signature, warpscout's method) and demoted by the §8 rank rule, never by an RTT multiplier: it stays ranked, and `sort_rank = (1 << 32) | rtt_us` puts it after every non-flagged endpoint regardless of RTT, while its own RTT still orders the flagged ones among themselves.
-5. **Meta fetch:** `GET https://speed.cloudflare.com/meta` in-tunnel, with the client pinned to the step-2 addresses (the `resolve()` pinning pattern of `03-cdn-scan.md` §3.1) so a re-resolution cannot pick an IP outside the tunnel's allowed set. Records exit country + colo (IATA) in the finding (`exit_country`, `colo`; warpscout's report model).
-6. **Concurrency:** max 10 tunnels concurrently (warpscout `-jt 10`); each tunnel is fully torn down after validation (≤ 15 s cap).
-7. **Cancellation-aware teardown:** when the scan's cancellation token fires, in-flight tunnels are torn down promptly — not waited out to the 15 s cap. Teardown removes the tunnel's TUN interface and closes its sockets; it completes within 1 s so the engine task can be joined inside the GUI's 2 s window-close bound (`05-gui.md` §4). A tunnel that cannot be torn down in that time is reported as one `ScanEvent::Log` (`teardown-timeout: <endpoint>`) rather than silently leaked — the `ScanSummary` has no field for it, and a log line keeps the leak visible without inventing a counter.
-
-**Release gate.** Tier 2 enters a release only when the spike above has exited and its cargo feature is enabled; in such a build `--validate` turns the phase on, and it is still OFF by default. Whether it becomes default-on is qmahyar's call at build time, not a spec commitment. Anything beyond this measurement harness stays post-v1.
-
-## 8. Output findings
-
-Per-endpoint finding (implements arch §4 `ModuleFinding`). The module declares its result columns with `fn columns(&self) -> &[ColumnSpec]` (arch §5), `ColumnSpec { key, header }`; the CLI table and CSV render exactly those columns in declared order, and each finding's `to_row()` emits exactly those keys (arch §4). `FindingRow` carries the declared keys and nothing else — there is no auxiliary map, and an inapplicable field is `CellValue::Null`. The keys are defined once here and inherited by the table, CSV and JSON:
-
-| Key | Header | Value |
-| --- | --- | --- |
-| `endpoint` | Endpoint (`ip:port`) | the finding's endpoint — `address:port`, one row per alive endpoint whatever the address's port count (§3) |
-| `rtt_ms` | RTT (ms) | handshake RTT from a type-2 response (`AliveKind::Type2Response`); null for a cookie finding (`AliveKind::Cookie`) |
-| `status` | Status | `alive` / `cookie` / `torn-down` (`alive` = type-2 response, `cookie` = type-3 cookie reply; `torn-down` is tier-2 only, §7) |
-| `colo` | Colo | tier-2 exit colo (IATA); null when tier 2 is off (always, in v1) |
-| `exit_country` | Exit country | tier-2 exit country; null when tier 2 is off (always, in v1) |
-| `noise_preset` | Noise preset | preset used (`off` / `light` / `heavy`) |
-
-- **Ranking — `sort_rank(&self) -> Option<u64>`.** A single `u64` in microseconds; `Some(rank)` sorts ascending (lower is better) and core orders the `finalize` output by it. An `AliveKind::Type2Response` finding ranks by its measured handshake RTT, `sort_rank = rtt_us`. A `torn-down` endpoint (§7 step 4) stays ranked but is demoted unconditionally by a flag bit: `sort_rank = (1 << 32) | rtt_us`, so every torn-down endpoint sorts after every non-flagged endpoint regardless of RTT, while its own RTT still orders the flagged ones among themselves. (The high bit is set only for flagged endpoints; `rtt_us` fits in the low 32 bits.) A cookie finding (`AliveKind::Cookie`, `rtt: None`) carries no RTT and therefore returns `None`: it is unranked, listed after every ranked finding, and never dropped from the output — `None` never means "omit this finding" (arch §4).
-- **`results` counts ranked findings only.** The top-N applies to ranked findings; an unranked cookie finding never occupies one of the `results` slots — it is always listed, in addition to the top-N, never inside it (§6).
-- **One finding per alive endpoint — never per address.** warp's `finalize` emits a finding when the verdict is `Alive` — `AliveKind::Type2Response` or `AliveKind::Cookie` (§4). An address that answers on two ports yields two findings, one per endpoint; `alive` counts endpoints, so `alive` equals the number of findings. An endpoint whose verdict is `Dead` — including a probe cancelled mid-flight, even after an answered try — produces no row at all: `probed` counts endpoints attempted, `dead = probed − alive` is never serialized and never a row (`01-architecture.md` §4), and `filtered` stays a subset of `alive`.
-- **Drops are marked by `is_filtered()`, not by a status string.** An endpoint the `max-rtt` filter drops or the retained top-N cuts keeps its finding and reports `is_filtered() == true`; "not retained" (§6) means not retained in the ranked set, never removed from the findings. The `status` column carries only `alive` / `cookie` / `torn-down` and does not encode filtering.
-- **`totals.filtered`.** warp's `totals.filtered` = the number of findings marked `is_filtered()` — alive endpoints the `max-rtt` filter dropped or the retained top-N cut. It is a subset of `alive`, never a separate probe verdict class, and `dead` endpoints never appear in it. Cookie-challenged findings are alive and always retained, so they are never counted there.
-- CSV header/row per arch §4 (headers come from `columns()` in declared order, never from the finding type); JSON serializes the same row, so tier-2 fields appear as `null` when tier 2 is off — there is no flatten/`extra` map.
-- Live progress shows the same four fields in both frontends: completed/total, `alive`, elapsed, and the current top-5 endpoints by RTT — the CLI renders them as its status line (`04-cli.md` §3).
-
-## 9. Success tests (module level)
-
-- T1: unit — LCG walk over a /24 emits all 256 addresses exactly once before repeating (full-period property test).
-- T2: unit — plan validation (§2.2, one IPv4 rule — containment in the endpoint-pool superset **and** prefix ≥ /20 — plus the IPv4-only input rule), run in the order options → range → budget → identity (§5): a published-CDN CIDR (inside the global allowlist, outside the §2.1 endpoint superset), `188.114.96.0/21` (too wide — a /21 is never contained in the pool superset) and a /19 are each rejected as `AllowlistViolation`; a /16 is the same typed error; `188.114.96.0/22` → accepted; `162.159.192.0/24` → accepted; an IPv6 CIDR (`2606:4700:d0::/48`, inside the superset) → `AllowlistViolation` naming that v1 takes no custom IPv6 input; `v6-samples` < 64 with v6 enabled → typed error. The identity gate remains last: with no identity on disk those allowlist cases still return `AllowlistViolation`, not `IdentityMissing`, and a valid CIDR reaches the gate (`IdentityMissing`).
-- T3: unit — plan invariants (§6): `port-mode full` at defaults is rejected (`InvalidPlan`; it breaches both the packet ceiling and the ≈576 s floor); `charged_packet_count` > 250,000 → typed plan error; the default plan passes; `noise = heavy` requires the 63 s floor (a 60 s `scan-timeout` is rejected); totals on a synthetic `standard`-mode scan in which two endpoints of one address answer: `alive` = 2, the findings vector holds two rows (one per endpoint), and `probed = alive + dead` holds; a synthetic plan above 64,512 endpoints — 75,600, from `--sample-per-subnet 100 --port-mode full --noise off --scan-timeout 300`, which passes the packet ceiling at 151,200 charged packets and the 243 s floor — returns `ScanError::InvalidPlan` naming the 75,600 endpoint count and the 64,512 bound, with no probe started.
-- T4: `#[ignore]` live — handshake probe against `engage.cloudflareclient.com:2408` from a registered identity must produce a **type-2 (`0x02`) handshake response**: exactly 92 bytes, with the **receiver** index at bytes 8..12 equal to the sender index the initiation carried at bytes 4..8 — taken from the initiation bytes the probe sent, never from the `index` argument passed to `Tunn::new`, which boringtun transforms (`index << 8`, then an increment before the first send, so the wire value is `(index << 8) + 1`) — and the verdict `Alive { rtt: Some(..), detail: AliveDetail { kind: AliveKind::Type2Response, facts: {} } }` with RTT < 400 ms. The assertion is the **receiver-index check, not a payload decryption**: `Tunn::parse_incoming_packet` parses the layout only, and the AEAD open lives in `receive_handshake_response`, reachable only through `Tunn::decapsulate`, which this probe does not drive. A type-2 response is the only reply that proves the responder's static key (§4 step 4); `≥ 1 Alive` is not the assertion: a type-3 cookie reply is also `Alive` (`rtt: None`, `detail: AliveDetail { kind: AliveKind::Cookie, .. }`) and proves only that the endpoint answered, not that our MAC1 key is the responder's. A cookie reply from the same probe is a separate, weaker assertion (`AliveKind::Cookie`, no RTT, unranked §8) — reachability, never proof of the responder key.
-- T5: `#[ignore]` live — full default scan completes < 90 s and produces ≥ 1 finding on a healthy network.
-- T6: unit — identity gate ordering and registration mapping (§5): no identity file with default options → `plan()` returns `IdentityMissing` before address generation; the same with `--cidr 192.0.2.0/31` → the allowlist error, not `IdentityMissing` (the gate runs last); the status→hint mapping is asserted by calling the pure `registration_rejected(status, api_version)` directly — 404 → `RegistrationRejected` with the version-drift hint; 403 (the `1020` signature) → the fingerprint text; 429 → the rate-limit hint, with no retry — because the `mock` feature loads a scripted identity, not a registration HTTP response, so there is no seam for a synthetic HTTP status. The live transport is proved only by the P1 spike (risk (e)), so this case runs hermetically in gate 4 (`cargo test --workspace`, no `--features mock`).
-- T7 (**post-v1 test**, not a v1 gate; gated with §7): unit — tier 2 with tunnel availability forced off returns `Tier2Outcome::Skipped { reason }`, emits one `ScanEvent::Log`, and leaves the tier-1 findings unchanged with the tier-2 fields `null`.
-- T8: unit — finalize folding (§8): over synthetic outcomes, the findings come out in rank order — healthy endpoints by ascending RTT; a torn-down endpoint sorts after every non-flagged endpoint because of the `(1 << 32) | rtt_us` rank bit; cookie-challenged findings are unranked and listed last. `max-rtt` drops and top-N cuts are marked `is_filtered() == true`; cookie findings never occupy a `results` slot and are never counted in `totals.filtered`; `totals.filtered` equals the number of findings marked filtered.
-- T9: unit — identity import (§5): a WGCF-format fixture (private key, peer public key, endpoint, reserved bytes) is parsed and stored in `identity.json` with all four fields; a malformed fixture is a typed error naming the missing or invalid field, and nothing is written on failure.
-
-## 10. Non-goals (module)
-
-- No MASQUE/TCP-443 fallback probes in v1 (research §4 flags this as needed where UDP is fully dropped; it's the first candidate post-v1 feature — recorded as future, not spec'd here).
-- No AmneziaWG junk-parameter search (`find-junk` loops) in v1; the noise presets cover the light/heavy spectrum. AWG profile search is a post-v1 candidate.
-- No config/profile export (Vision N2).
-
-## 11. Addendum: port discovery, tier 2 and config export (2026-12-03)
-
-This addendum supersedes the clauses it names. Everything it does not name
-stands as written above. The owner approved lifting three §10 non-goals
-(MASQUE excepted, see §11.5) and the §7 "post-v1" status.
-
-### 11.1 Port discovery is the default (supersedes §3's mode table and default)
-
-`port-mode` gains a `discovery` mode and makes it the default. Its ports are
-the **primary four first** — `2408, 500, 1701, 4500`, in that order — followed
-by the other 50 ports of the canonical 54-port list in a per-address shuffled
-order, and the plan sets `stop_on_first_answer`. The primary four are the
-ports WARP endpoints answer most reliably; the rest is the sweep a filtered
-network needs, paid only when nothing primary answers.
-
-| Mode | Ports | Default |
-| --- | --- | --- |
-| `discovery` | primary four, then the remaining 50; stops at the first answer | ✓ |
-| `pinned` | 2408 only | |
-| `standard` | 500, 1701, 2408, 4500 | |
-| `full` | the canonical 54-port list; stops at the first answer | |
+The canonical list has **54 entries**; research §2.2's "55/56-port list" heading is a stale label. `PORTS_PRIMARY` = `[2408, 500, 1701, 4500]` — the ports WARP endpoints answer most reliably. `ports_discovery()` appends the 50 remaining ports of `PORTS_FULL` in list order; `address_ports` then shuffles the tail per address (LCG seeded from the address XOR `WALK_SEED`) so a filtered port does not serialise every address behind the same first timeout.
 
 Two further options shape the port list:
 
-- `port` (1–65535): pins every address to one port and overrides `port-mode`.
-- `sweep-ports` (`first` default, `open`): `first` keeps the first answering
-  port per address; `open` reports every answering port as its own row and
-  turns `stop_on_first_answer` off.
+- `port` (1–65,535) pins every address to one UDP port and overrides `port-mode`; `ports_per_address` is then 1.
+- `sweep-ports` (`first` default / `open`): `first` sets `stop_on_first_answer`; `open` reports every answering port as its own row and turns the flag off.
 
-**The default sample drops from 256 to 8 addresses per /24.** Discovery at
-256 per /24 is infeasible: 3,584 addresses × 54 ports × 7 packets is far above
-the 250,000-packet ceiling and its floor is far above 90 s. At 8 per /24 the
-default plan is 14 × 8 = **112 addresses**, discovery gives 112 × 54 =
-**6,048 endpoints** and 6,048 × 7 = **42,336 charged packets** (light noise),
-and its floor is ceil(112 / 512) = 1 wave × 54 ports × 1.525 s ≈ **83 s**,
-inside the 90 s default. `sample-per-subnet 256` still selects the whole /24
-and is the way to scan exhaustively with `pinned` or `standard`.
+`stop_on_first_answer` is true only when `port` is unset, the mode is `discovery` or `full`, and `sweep-ports` is `first`. `pinned` and `standard` always probe their whole list.
 
-**Discovery is two target groups.** The runner expands `targets` in order and
-dispatches under a semaphore, and `stop_on_first_answer` is only consulted
-before a probe is dispatched. With all 54 ports on one target, the first wave
-puts every port of the first ~9 addresses in flight before any answer comes
-back, leaving nothing to stop: measured, 6,046 of 6,048 endpoints answered.
-The plan therefore emits each address twice — once with the primary four, once
-with the extended 50 — with **all primary groups before all extended groups**.
-The first wave is then the primary four of every address. Measured with the
-fix: 992 probes and 2.4 s for the same plan, a 6× reduction.
+**Discovery is two target groups.** The runner expands `targets` in order and dispatches under a semaphore; `stop_on_first_answer` is consulted only before a probe is dispatched (`runner.rs`). With all 54 ports on one `ScanTarget`, the first wave puts every port of the first ~9 addresses in flight before any answer returns, leaving nothing to stop — measured, 6,046 of 6,048 endpoints answered. The plan therefore emits each address twice — once with `PORTS_PRIMARY`, once with the 50 extended ports — with **all primary groups before all extended groups** (`plan.rs`). The first wave is then the primary four of every address, and an address that answers one of them never reaches its extended ports. Measured with the fix: **992 probes and 2.4 s** for the same plan, a 6× reduction.
 
-**"First answering port" is settled in `finalize`, not by the runner.** An
-address's primary ports are dispatched together, so several can answer before
-any is marked as the address's answer. With `sweep-ports first`,
-`finalize` keeps the fastest answering port of each address and marks every
-other port of that address `is_filtered() == true`; nothing is dropped. No
-finding is removed for it — the duplicates stay in the model and in JSON.
+**"First answering port" is settled in `finalize`, not by the runner.** An address's primary ports are dispatched together, so several can answer before any is marked as the address's answer. With `sweep-ports first`, `keep_first_answer_per_address` keeps the fastest port per address (by rank, so a cookie reply never beats a timed one) and marks every other port of that address `is_filtered() == true`; nothing is dropped, and the duplicates stay in the model and in JSON.
 
-**`results` counts rows a user sees.** The top-N cut skips rows that are
-already filtered, whether by the first-answer rule or an RTT bound. Without
-that, one fast address's duplicates crowd every other endpoint out of the
-table: measured, 2 rows shown instead of 50.
+## 4. The probe (tier 1)
 
-**Defaults changed with this.** `results` is **50** (was 8): discovery finds
-hundreds of alive endpoints, and 8 hid 99% of them behind "Show filtered".
-`max-rtt` is **2000 ms** (was 400): on a slow network every answering endpoint
-can be slower than 400 ms — measured, 1,422–1,487 ms for all 12 that answered
-— and the old default then produced an empty table with every endpoint hidden.
-A user on a healthy network can lower it to rank a tight field. Tier 2 gets
-its own bound, `validate-count` (1–50, default 10), so a larger `results`
-does not silently multiply how many tunnels are brought up.
+One probe = one WireGuard Noise_IKpsk2 initiation → response/cookie exchange against the registered identity's keys, using **boringtun 0.7.1**'s `noise` module (`probe.rs`).
 
-§6's "Default plan" paragraph, and every number in §6 and §9 derived from
-3,584 addresses on one port, are superseded by this paragraph. The old
-`full`-at-defaults rejection (§9 T3) survives in a new form: `full` over
-every /24 (`sample-per-subnet 256`) still breaches the ceiling and is still
-rejected.
+**Construction.** `Tunn::new(static_private, peer_static_public, preshared_key, keepalive, index, rate_limiter)` is called per probe with `preshared_key = None`, `persistent_keepalive = None`, `rate_limiter = None` and `index = INDEX` (`1`). WARP carries no PSK, and a non-`None` PSK is a silent trap: the responder cannot derive the same key, every initiation fails to authenticate, and the probe sees silence or at most a cookie reply with no error to point at. Each probe builds its own ephemeral handshake state from the static identity keys; no cross-probe state is shared, so bounded concurrency cannot corrupt sessions.
 
-### 11.2 Tier 2 ships, without a TUN driver (supersedes §7)
+**Datagrams.** Each probe binds `0.0.0.0:0`, `connect`s to the endpoint, and sends in order:
 
-§7 was designed around a TUN adapter, wintun and elevation. It ships instead
-as a **userspace** tunnel: `boringtun::noise::Tunn` is a pure state machine,
-so one task owns a UDP socket, the `Tunn` and the IP demux, and no driver and
-no administrator rights are needed. It is still OFF by default and enabled by
-the `validate` option (the `--validate` of §7's release gate).
+1. **Warm-up** — one 64-byte datagram whose first byte is `0x01`, priming NAT/conntrack and DPI with a WireGuard-shaped packet. Always sent, including under `--noise off`, and charged separately (`warmups_per_probe = 1`).
+2. **Noise** — `noise_datagrams(preset)` 64-byte datagrams filled with `0x2a`. Sent only to mask the handshake from DPI (research §2.3, BPB-Warp-Scanner and warp-plus `initiateHandshake()`); exposed as a first-class option, not a hidden trick.
+3. **Initiation** — the 148-byte type-1 message from `Tunn::format_handshake_initiation(dst, false)`. cftool does not hand-roll the bytes: boringtun owns the Noise construction, the TAI64N timestamp and MAC1 (keyed with `"mac1----"` + the peer's static public key, `LABEL_MAC1` in `handshake.rs`). `force_resend` is always `false` because exactly **one** initiation is sent per probe — a timed-out attempt is `Dead { reason: Timeout }` and is never re-sent, since a re-send would emit an uncounted datagram and break the charged-packet count. `Tunn::encapsulate()` is not the entry point: it emits an initiation only through its no-session fallback (it queues a payload and then calls the formatter), which would tie the send to a payload cftool does not have.
 
-What differs from §7's design:
+**Noise timing (`probe.rs`).** The delay between noise datagrams is derived from the plan's `probe_overhead` (the `ProbeBudget.overhead` the runner passes): each datagram is sent, then the probe sleeps `overhead_left / 8` clamped to ≥ 1 ms and ≤ `overhead_left`, decrementing `overhead_left`; once `overhead_left` is exhausted it sleeps a fixed 2 ms (`LIGHT_NOISE_DELAY`). The charged totals — `noise_overhead_ms`: `off` 0 ms, `light` 25 ms, `heavy` 7,500 ms — are what the plan and the feasibility floor use; they are the budget the delay draws from, not a per-datagram constant. The warm-up datagram carries no delay of its own.
 
-- **No TUN interface and no elevation precondition**, so §7 step 1's skip
-  path does not exist: tier 2 runs everywhere, including the GUI.
-- **In-tunnel TCP is built in-process**, not by the OS: a minimal TCP state
-  machine (three-way handshake, in-order delivery with a reorder buffer, FIN)
-  carries the TLS exchange.
-- **The meta fetch reads `/cdn-cgi/trace`, not `/meta`.** `speed.cloudflare.com/meta`
-  now answers 403 to every client, verified from the host and not only through
-  the tunnel; `/cdn-cgi/trace` is the supported endpoint and carries the same
-  `colo` and `loc`. It has no city or region, so `node_location` is left
-  empty rather than guessed.
-- **Whole-pass cap is 40 s**, not §7's 15 s: the echo burst takes about a
-  second, and the TLS exchange through a lossy tunnel costs a round trip per
-  retransmission.
-- §7 step 7's `teardown-timeout` log line does not exist: the tunnel is one
-  task that `Drop` aborts, so there is no interface to remove and nothing to
-  time out.
+| Preset | Datagrams | Charged overhead |
+| --- | --- | --- |
+| `off` | 0 | 0 ms |
+| `light` (default) | 5 | 25 ms |
+| `heavy` | 50 | 7,500 ms |
 
-**Wire format, verified live.** WARP carries its client id in the three
-`reserved` bytes of WireGuard's little-endian u32 message type. The id
-overwrites bytes 1..4 of the packet **in place**; inserting it after the type
-byte instead shifts every field, produces a 151-byte initiation, and the
-server silently drops it. Inbound datagrams have their reserved bytes zeroed
-before `decapsulate`, which checks they are zero; the length is unchanged.
+**Reply.** The probe reads up to 92 bytes under `budget.per_attempt_timeout` and hands them to `classify_response(bytes, our_wire_index)`:
 
-The echo burst fires 10 echoes 100 ms apart and collects replies afterwards,
-each matched by sequence number. A blocking wait per echo would cost the full
-timeout for every lost echo.
+- **Type 2 (`0x02`), exactly 92 bytes** (`RESPONSE_BUFFER_SIZE`): `Tunn::parse_incoming_packet` must yield `Packet::HandshakeResponse` whose `receiver_idx` (bytes 8..12 — the responder echoing **our** sender index) equals `our_wire_index`; the responder's own `sender_idx` (bytes 4..8) is not compared. Match → `Alive { rtt: Some(send→receive), detail: AliveDetail { kind: AliveKind::Type2Response, facts: {} } }`. Otherwise `Dead { reason: DeadReason::ParseFailure }`.
+- **Type 3 (`0x03`), exactly 64 bytes**, parsing as `PacketCookieReply` → `Alive { rtt: None, detail: AliveDetail { kind: AliveKind::Cookie, facts: {} } }`: the endpoint is up and rate-limiting, unranked (§8).
+- Anything else → `Dead { reason: DeadReason::ParseFailure }`.
 
-**New options:** `validate` (bool, default false), `validate-count` (1–50,
-default 10), `tunnel-concurrency` (1–64, default 10), `node`, `country`,
-`exclude-node`, `exclude-country` (lists of IATA colo codes / ISO country
-codes; empty means no filter). The filters mark a finding `is_filtered() ==
-true`, they never drop it. A finding with no colo (tier 2 off, or the trace
-fetch failed) passes an empty filter and fails any non-empty include list.
+**The boringtun index-shift trap.** The `index` passed to `Tunn::new` is not the wire value. boringtun's `Handshake::new` stores `global_idx` as `next_index`, and `inc_index` (`noise/handshake.rs`, boringtun 0.7.1) returns the value **after** incrementing its low byte: `(index & !0xff) | (idx8 + 1)`. The first initiation therefore carries `(INDEX << 8) + 1 = 257` for `INDEX = 1`, and cftool compares the response against exactly that, `derive_wire_index(INDEX) = (INDEX << 8) + 1` (`derive_wire_index`, pinned by `response_index_rule`). Comparing a response against the bare constructor argument (`1`) mismatches on every endpoint and classifies the whole scan `Dead { reason: DeadReason::ParseFailure }` with no error to point at.
 
-**New columns:** `tun_rtt_ms`, `loss_pct`, `node_location`, alongside the
-`colo` and `exit_country` columns §8 already reserved. `status` gains
-`torn-down`, and a torn-down finding ranks `(1 << 32) | rtt_us` as §8
-describes.
+**What a type-2 response proves — and does not.** `parse_incoming_packet` is parse-only: it reads the layout and performs no cryptographic check. The AEAD open lives in boringtun's `receive_handshake_response`, reachable only through `Tunn::decapsulate`, which this probe never drives — so the verdict must not be read as "the response decrypted". It does prove the responder's static key: the server decrypts the initiation's encrypted static only after validating MAC1 against that key, and answers with a type-2 rather than a cookie or silence only when that succeeded. A cookie reply proves only that the endpoint answered.
 
-### 11.3 Config export ships (lifts the third §10 non-goal)
+**Outcome.** `ProbeOutcome { target, verdict, attempts, started_at }` with `AttemptRecord { tries_made: 1, tries_succeeded: 0 | 1, try_rtts_us }` — the handshake RTT is recorded for a type-2 try, nothing for a cookie. Liveness is the verdict, never the try count. A probe cancelled mid-flight is `Dead { reason: DeadReason::Cancelled }` even if an earlier try had succeeded. Bind, `connect` or send failure is `Dead { reason: DeadReason::Unreachable }`; an undecodable identity key is `Dead { reason: DeadReason::Internal }`. warp has no `Filtered` verdict: filtering is the post-probe step in `finalize`, marked with `is_filtered()` (§8).
 
-`cftool warp export --endpoint ip:port [--format wg|awg|mihomo] [--mtu N]
-[--awg] [--out FILE]` renders a ready-to-import client config for the stored
-identity. It is a declared subcommand, so the CLI and GUI reach it through the
-shared metadata like every other command.
+**Responder static key.** The WARP peer key is `config.peers[].public_key` from the registration response — server-issued and possibly rotating, so it is stored in `identity.json` (§5) and never compiled in. A value seen in older wgcf-generated profiles is a historical constant and must be re-verified against a live registration before use. A stale or wrong key yields silence or cookie replies only, never a type-2 response.
 
-- `wg` is wgcf's profile template verbatim.
-- `awg` is the same `.conf` with the AmneziaWG keys; the defaults are
-  warpscout's (`Jc 6`, `Jmin 10`, `Jmax 50`, `I1` the DNS-query signature).
-- `mihomo` is a single `proxies:` entry in mihomo's WireGuard shape, the only
-  format that carries the three `reserved` bytes — a wg-quick `.conf` has no
-  key for them.
-- **usque is deliberately absent.** Its `config.json` describes a MASQUE
-  device (an ECDSA key, an access token, a licence), none of which a
-  WireGuard identity carries, so no honest usque config can be rendered from
-  one.
+## 5. Identity bootstrap
 
-The `Address` lines are WARP's fixed `172.16.0.2` and warpscout's v6
-fallback: `Identity` stores only key material, not the per-device addresses
-the registration response carries.
+Probes need a registered WARP identity: a Curve25519 keypair plus the registration Cloudflare's API returns when the official client registers.
 
-### 11.4 AmneziaWG is export-only
+**Storage.** `Identity { private_key, peer_public_key, endpoint, reserved }` in `identity.json` under `dirs::config_dir()/cftool` (0600 on unix; the user-profile ACL on Windows). Keys are standard, padded base64; `reserved` is the three decoded bytes of `config.client_id`. `#[serde(deny_unknown_fields)]`. The identity is the module's only credential and never enters options, output, or logs.
 
-`export --format awg` writes a valid AmneziaWG config, and the scanner does
-**not** probe with AmneziaWG obfuscation. The noise presets (§6) are the only
-on-wire masking the probe performs.
+**Registration contract** (verified against ViRb3/wgcf master, 2026-11-16; TLS evidence in `docs/research/warp-registration-tls.md`):
 
-### 11.5 MASQUE is not implemented, and says so
+| Item | Value |
+| --- | --- |
+| Method + path | `POST https://api.cloudflareclient.com/{API_VERSION}/reg`, `API_VERSION = "v0a5641"` |
+| Headers | `User-Agent: 1.1.1.1/6.38.9-5641 (Android 16.0.0)` (`USER_AGENT`), `CF-Client-Version: a-6.38.9-5641` (`CLIENT_VERSION`), `Content-Type: application/json; charset=UTF-8`, `Connection: Keep-Alive`; cftool sets no `Accept` header itself, but reqwest's builder adds its default `Accept: */*` to every client |
+| TLS profile | HTTP/1.1 only (`http1_only`), ALPN `http/1.1`, cipher suites exactly `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384` and `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` (`make_client`: a rustls `ClientConfig` built on the ring provider with those two suites and `webpki_roots`, injected with `tls_backend_preconfigured`). TLS 1.2 as minimum **and** maximum comes from `with_safe_default_protocol_versions()`: that builder method returns TLS 1.2 and 1.3, and the two AES-256-GCM suites are TLS 1.2-only suites, so no 1.3 handshake can be negotiated. `make_client` also calls `tls_version_min` / `tls_version_max` (TLS 1.2), but with a preconfigured `ClientConfig` reqwest 0.13.5 ignores those builder fields — they are read only by its own `TlsBackend::Rustls` arm — so they are documentation, not enforcement |
+| Body (JSON) | `fcm_token: ""`, `install_id: ""`, `key` (the public key, standard base64), `locale: "en_US"`, `model: "cftool"`, `tos` (RFC 3339 registration timestamp), `serial_number: ""`, `os_version: "16.0.0"`, `key_type: "curve25519"`, `tunnel_type: "wireguard"` — no other field (`RegisterBody`) |
+| Response fields used | `config.peers[0].public_key` (responder static key), `config.peers[0].endpoint`, `config.client_id` (base64; its first three decoded bytes are `reserved`) |
 
-MASQUE is not a transport choice on the WireGuard identity. It needs an ECDSA
-P-256 key enrolled through a different registration API, its own address
-pools and ports, a CONNECT-IP client over QUIC, and a patched `h3` that
-accepts Cloudflare's `cf-connect-ip` protocol name and the deprecated
-`0x276` datagram setting. None of that ships here, and **the `transport`
-option does not exist**: an option that is accepted and silently behaves as
-WireGuard would be a false claim in the UI.
+- **One build constant.** The `build_constants!("5641")` macro derives `BUILD_NUMBER`, `API_VERSION`, `USER_AGENT` and `CLIENT_VERSION` from one literal, so a bump cannot leave them inconsistent. The values were re-verified against wgcf master on 2026-11-16; research §2.7's `v0a884`/`okhttp` pair is outdated and cited for the technique only.
+- **The `endpoint` field has two shapes.** Cloudflare sent a plain `host:port` string until late 2026, when it became an object with per-family addresses, a `host:port` and a port list. Both decode through the untagged `RespEndpoint` enum (`HostPort(String)` | `Detailed { host }`) and `host` is the field read — the string form is kept so a server-side rollback cannot break registration (`registration.rs`, fixture captured live 2026-12-01 in `t6_registration_response_decodes_new_endpoint_shape`).
+- **TLS profile — verified; whether it is *required* is not.** The profile the registration presents is known and fixed. Whether a stock Rust ClientHello is refused is **unverified**: wgcf's Go client used stock `crypto/tls` for years, and the September 2026 failures were **429**s whose cause was never isolated (`warp-registration-tls.md` §2). This spec therefore does not assert that a stock hello will be refused. The ClientHello-impersonating fallback (`wreq` 0.16.3 on BoringSSL, MSRV 1.98) is not shipped; the primary path clears the toolchain floor, and raising the floor for the fallback is a separate decision.
+- **Status mapping — one pure function.** `registration_rejected(status, api_version) -> RegistrationRejected { status, api_version }` is the single error variant for a non-2xx registration, and `registration_hint(status)` selects the hint text from the status alone — no transport, clock or identity state — so tests call it directly. **404** → API version drift ("Cloudflare may have changed the API version; check the build constant"); **403** → "likely fingerprint/policy rejection (TLS profile); import a WGCF identity as a workaround"; **429** → "rate limited; try again later (no automatic retry)". The 403 reading is a **hypothesis**: it comes from wgcf 2.2.32's historical code comment ("Match app's TLS config or API will reject us with code 403 error 1020"), and no 403/`1020` was observed in 2026 — the rejection reproduced was a **429** (wgcf issue #626). The hint therefore says "likely"; a 429 is never evidence of a fingerprint mismatch (`warp-registration-tls.md` §6–§7).
+- **No retries, no silent registration.** `register(force, cancel)` makes exactly one request per call; a transport failure is `ScanError::Network { target, cause }` (exit 4), and cancellation before or during the request is `ScanError::Cancelled`.
+- **No identity, no scan — and the gate runs last.** With no registered identity, `build_plan` returns `ScanError::IdentityMissing` before any socket opens. Registration is always one explicit user action. The check order in `build_plan` is options → range (custom CIDRs) → addresses and ports → core's `validate_plan` → the feasibility floor → identity, matching `01-architecture.md` §3's contract: `cftool warp-scan --cidr 192.0.2.0/31` fails on the allowlist even on a machine that has never registered (observed: `allowlist violation: custom CIDR '192.0.2.0/31' is outside the WARP endpoint pools…`, exit 3), and a plan that breaches the packet ceiling or the floor reports `InvalidPlan` whatever the identity state.
+- **Mock identity.** The scripted identity is warp's, not core's: the module's `mock` cargo feature swaps `load_identity()` for `scripted_identity()` (fixed keys, endpoint `162.159.192.1:2408`, `reserved [0, 0, 0]`) in `build_plan`, `probe()` and `validate()`, and `identity register` for `register_mock()`. The identity gate is satisfied under `--mock` with no network, so the tests that need a registered identity run hermetically.
+- **Ethical note.** This is the same registration the official client performs, with a legitimately generated keypair — the same packets the official app sends, to endpoints Cloudflare publishes for client use. No automation beyond one registration per user action.
 
-**Where that work would start**, so it is not rediscovered:
+### 5.1 Declared commands and the identity dialog
 
-- `h3` 0.0.8's `:protocol` pseudo-header is a closed enum (`src/ext.rs`):
-  only `webtransport` and `connect-udp`, with `ProtocolInner` private and the
-  value hard-coded in both `as_str` and `FromStr`. Cloudflare's
-  `cf-connect-ip` cannot be sent through the published crate; it takes a
-  vendored copy under a `[patch.crates-io]` entry with one `ConnectIp`
-  variant added in that file.
-- `SettingId::H3_DATAGRAM = 0x33` is hard-coded in `is_supported()`
-  (`src/proto/frame.rs`), and Cloudflare wants `0x276`: a second edit to the
-  same vendored copy.
-- `quinn 0.11.12` is already in `Cargo.lock` through `reqwest` for other
-  targets; `h3 0.0.8` and `h3-quinn 0.0.10` are the crates to add.
-- A vendored `h3` under a path dependency is held to the workspace's
-  `-D warnings` gate where a registry crate is not, so its manifest needs a
-  `[lints]` table allowing upstream's own lints.
+The module declares five subcommands (`SUBCOMMANDS`) and one dialog. Both frontends dispatch on the declared name alone through `run_command` (`01-architecture.md` §5); neither frontend names a command or a field.
 
-### 11.6 Live tests
+| Command | Declared args | What it does |
+| --- | --- | --- |
+| `identity register` | `force` (bool, default false) | `register(force, cancel)`: returns the stored identity when one exists and `force` is false (no network); otherwise one registration request, then `store_identity` |
+| `identity import` | `file` (text) | `import_wgcf_file`: parse a WGCF-format config, store only if parsing succeeds, no network |
+| `identity save` | the dialog's four fields | `store_from_fields(private_key, peer_public_key, endpoint, reserved)` — validate as entered, then store; no WGCF file |
+| `identity show` | none | loads the identity and prints nothing (see defect) |
+| `export` | `endpoint` (text), `format` (enum `wg`/`awg`/`mihomo`), `awg` (bool), `mtu` (576–1,500), `out` (text) | renders a client config (§7) |
 
-Two `#[ignore]` tests hit Cloudflare and need a registered identity:
-`live_handshake_against_engage_endpoint` (tier 1, the control) and
-`live_tier2_against_engage_endpoint` (tier 2). The endpoint flaps — a
-handshake timeout is a network result, not a test failure — so the tier-2
-assertion is conditional: a tunnel that comes up must answer an echo and read
-its exit. A verified run reported `colo LAX`, `country US`, matching what the
-host's own `/cdn-cgi/trace` says about the same exit.
+`IDENTITY_DIALOG` is `DialogSpec { id: "identity", title: "WARP identity", fields: [private_key (Secret), peer_public_key, endpoint, reserved], confirm_command: "identity save" }`. `ACTIONS` declares `Identity…` (`OpenDialog { dialog: "identity" }`) and `Register identity` (`RunCommand { command: "identity register" }`).
+
+**WGCF import** (`parse_wgcf`): case-insensitive `PrivateKey`, `PublicKey`, `Endpoint`, `Reserved` keys; section headers, blank lines and `#`/`;` comments ignored; every other key skipped. Keys must decode to 32 bytes; `Endpoint` must contain `:`; `Reserved` is three comma-separated decimal bytes, three-byte base64, or three literal bytes. Errors are `WarpError::Import { field, reason }` naming the field. This is the recovery path when registration is refused (429, `1020`, API drift): an identity generated elsewhere still scans.
+
+**Known defect — `identity show` prints nothing.** `run_command("identity show")` calls `load_identity()?` and returns `Ok(())` without printing (`lib.rs`). The command's declared description ("Show the stored identity (private key masked)") and the `identity.rs` module comment ("`identity show` masks the private key at the CLI boundary") describe an intention that is not implemented: the only observable effect is `IdentityMissing` (exit 3) when no identity is stored. Nothing masks or prints the key anywhere, so no key leaks either — the command is simply inert.
+
+## 6. Options
+
+All ranges and defaults are `OPTIONS_SPEC` and `WarpOptions::try_from_options` in `options.rs`. A wrong type or an out-of-range value is `ScanError::OptionsInvalid { key, reason }` (exit 1).
+
+| Option | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `pool` | enum | `default` | `default` (all §2.1 rows) / `classic` (the six warp-plus v4 /24s) / `custom` |
+| `cidr` | list<cidr> | — | `custom` only; IPv4, ≥ /20, inside the endpoint pools (§2.2). A non-empty list resolves `pool` to `custom` |
+| `sample-per-subnet` | int | 8 | 1–256; 256 = the whole /24 |
+| `v6-samples` | int | 256 | per /48, 1–65,535; floor 64 when `enable-v6` is set (`InvalidPlan` below that) |
+| `enable-v6` | bool | false | adds 2 × `v6-samples` addresses; see the defect in §2.2 |
+| `port-mode` | enum | `discovery` | `discovery` / `pinned` (1 port) / `standard` (4) / `full` (54); §3 |
+| `port` | int | — | 1–65,535; pins every address to one port, overrides `port-mode` |
+| `sweep-ports` | enum | `first` | `first` keeps the fastest answering port per address; `open` reports every answering port and turns `stop_on_first_answer` off |
+| `timeout-per-probe` | ms | 1500 | handshake wait per attempt (`per_attempt_timeout`); 200–5,000 |
+| `concurrency` | int | 512 | UDP probes in flight, 1–4,096 (`01-architecture.md` §9) |
+| `max-rtt` | ms | 2000 | finding filter (warp-plus `MaxDesirableRTT`): slower RTT-ranked findings are marked filtered; ≥ 1, no upper bound |
+| `results` | int | 50 | visible rows retained, best first by `sort_rank` (warp-plus `IPQueueSize`); ≥ 1, no upper bound |
+| `validate` | bool | false | tier 2 on the top findings (§9) |
+| `validate-count` | int | 10 | how many of the top endpoints tier 2 measures, 1–50 |
+| `tunnel-concurrency` | int | 10 | concurrent tier-2 tunnels, 1–64 |
+| `node` | list<str> | — | keep only these colos (IATA, case-insensitive); empty keeps all |
+| `country` | list<str> | — | keep only these exit countries (ISO, case-insensitive); empty keeps all |
+| `exclude-node` | list<str> | — | drop these colos; empty drops none |
+| `exclude-country` | list<str> | — | drop these exit countries; empty drops none |
+| `noise` | enum | `light` | `off`/`light`/`heavy` (§4) |
+| `scan-timeout` | s | 90 | wall-clock ceiling; ≥ 1 |
+
+`results` is **50** (the spec once said 8): discovery finds hundreds of alive endpoints, and 8 hid 99% of them behind "Show filtered". `max-rtt` is **2000 ms** (was 400): on a slow network every answering endpoint can be slower than 400 ms — measured, 1,422–1,487 ms for all 12 that answered — and the old default then produced an empty table. A user on a healthy network can lower it to rank a tight field.
+
+### 6.1 Default plan and invariants
+
+**Default plan.** With all defaults and `enable-v6` off: 14 × 8 = **112 addresses**; discovery gives 112 × 54 = **6,048 endpoints**; `charged_packet_count` = 6,048 × (1 + 1 + 5) = **42,336 packets** at `light`; the floor is ceil(112 / 512) = 1 wave × 54 ports × 1,525 ms ≈ **83 s**, inside the 90 s default. Enabling IPv6 adds 2 × 256 = 512 addresses → 624 addresses / 33,696 endpoints / 235,872 charged packets, and the floor rises to 2 waves × 54 × 1.525 s ≈ **165 s**, above the 90 s default — so `--enable-v6` needs a raised `--scan-timeout`.
+
+**Worked non-default plan.** `--port-mode pinned --sample-per-subnet 256` restores the old exhaustive scan: 14 × 256 = **3,584 addresses** on one port → 3,584 endpoints, 3,584 × (1 + 1 + 5) = **25,088 packets** at `light`, and a floor of ceil(3,584 / 512) = 7 waves × 1 port × 1.525 s ≈ **10.7 s**. (The plan error names 11 s.) Discovery at 256 per /24 is infeasible — 3,584 × 54 × 7 is far above the ceiling — which is why the default sample is 8; `sample-per-subnet 256` is the way to scan exhaustively with `pinned` or `standard`.
+
+**Invariants** (validated at plan time; violation = `ScanError::InvalidPlan`, nothing probed):
+
+- `charged_packet_count` = endpoints × (`attempts_per_probe` + `warmups_per_probe` + `noise_datagrams_per_probe`) — one field, one formula (`01-architecture.md` §5). warp makes 1 attempt, charges 1 warm-up, and the noise term is 0 / 5 / 50, so a probe costs 2 / 7 / 52 packets. The count is a worst case: it charges every port of every address, and fewer packets are sent wherever `stop_on_first_answer` truncates an address's port sequence. The field is carried in the plan, never recomputed by consumers.
+- `charged_packet_count` ≤ 250,000 packets per scan (`MAX_CHARGED_PACKETS`, `01-architecture.md` §9) and `plan_endpoints` ≤ 64,512 (`MAX_PLAN_ENDPOINTS`: 65,536 result-lane events minus the 1,024-event control/log allowance, `01-architecture.md` §3.1) — both enforced by core's `validate_plan`, in that order after the range check. Observed rejections: `full` over every /24 (`--sample-per-subnet 256`) is 193,536 endpoints and is refused by the endpoint bound ("plan endpoint count 193536 exceeds the plan-time bound 64512"); `--sample-per-subnet 100 --port-mode full --noise off --scan-timeout 300` is 75,600 endpoints, 151,200 charged packets and a 243 s floor — inside every other bound — and is refused by the same message naming 75600. The lane bound is why `ResultLaneOverflow` stays the runtime backstop only.
+- `scan-timeout` ≥ ceil(`addresses` / `concurrency`) × `ports-per-address` × `per_probe_timeout`, where `per_probe_timeout` = `probe_overhead` + 1 × `timeout-per-probe` (`01-architecture.md` §5): `off` 1.5 s, `light` ≈ 1.525 s, `heavy` 9 s. Concurrency is measured in endpoints (a permit per in-flight endpoint), so one address's ports are not serialised behind one permit; the floor is per address as a conservative upper bound. Observed: the default plan needs at least 83 s ("warp plan needs at least 83s scan_timeout: ceil(112 addresses / 512) = 1 waves * 54 ports * 1525ms per probe"); `pinned` at 256 per /24 needs 11 s; `heavy` on that plan needs 63 s; the error always names the waves, ports, per-probe milliseconds and the minimum, and nothing is clamped.
+- `concurrency` ∈ 1..=4,096, owned by the module's option validation (`OptionsInvalid`, exit 1); core's 4,096 is a runner-construction backstop returning `InvalidPlan` (exit 3) that a correctly declared module never reaches (`01-architecture.md` §5, §9).
+- `v6-samples` ≥ 64 when `enable-v6` (`InvalidPlan`: "enable_v6 requires v6_samples >= 64 (got 32)").
+- `noise = heavy` charges up to 50 datagrams **and** 7.5 s of delay per probe — one preset, two costs, so the packet charge and the floor agree: `pinned`/`heavy` at 256 per /24 is 7 × 9 s = 63 s and 186,368 packets, inside both ceilings; `standard`/`heavy` would need 252 s and 745,472 packets and is rejected on both.
+
+### 6.2 Timing
+
+Defaults (6,048 endpoints, 512 concurrency, `per_probe_timeout` ≈ 1.525 s): the worst case is bounded by ≈ 83 s (1 address-wave × 54 ports × the 1.525 s per-probe cap); the typical case is far lower, since a probe that answers quickly never consumes its full cap and discovery stops an address at its first answer. The 90 s `scan-timeout` remains the hard ceiling.
+
+**Known defect — no live progress in the CLI.** The CLI prints nothing between start and the final table (`main.rs` drains the result lane only after the run finishes and renders no status line). The rolling top-5 and completed/alive status line described in `04-cli.md` §3 are not implemented there.
+
+## 7. Config export
+
+`cftool warp export --endpoint ip:port [--format wg|awg|mihomo] [--mtu N] [--awg] [--out FILE]` renders a ready-to-import client config for the stored identity (`export.rs`). `endpoint` is required and must parse as a `SocketAddr`; `format` defaults to `wg` (`resolved_default`); `mtu` defaults to 1280; `out` writes a file, otherwise the config goes to stdout.
+
+| Format | Output |
+| --- | --- |
+| `wg` | wgcf's `profileTemplate` verbatim: `[Interface]` `PrivateKey`, `Address = 172.16.0.2/32, 2606:4700:110:8d87:b0ba:4148:5a61:4873/128`, `DNS`, `MTU`; `[Peer]` `PublicKey`, `AllowedIPs = 0.0.0.0/0, ::/0`, `Endpoint`, `PersistentKeepalive = 25` |
+| `awg` | the same `.conf` with AmneziaWG keys after `MTU`: `Jc = 6`, `Jmin = 10`, `Jmax = 50`, `S1`–`S4 = 0`, `H1`–`H4 = 1..4`, `I1` = a DNS-query signature for icloud.com (`AwgParams::DEFAULT`, warpscout's defaults; `I2`–`I5` empty and omitted) |
+| `mihomo` | one `proxies:` entry (`type: wireguard`, `private-key`, `ip`, `ipv6`, `peers:` with `server`, `port`, `public-key`, `allowed-ips`, `reserved`, `persistent-keepalive`; `mtu`, `udp: true`, `remote-dns-resolve: true`, `dns`) in mihomo's WireGuard shape; `--awg` adds an `amnezia-wg-option:` block and renames the entry `AWG WARP` |
+
+- `Address`/`ip`/`ipv6` use WARP's fixed `172.16.0.2` and a fallback v6 address because `Identity` stores only key material, not the per-device addresses the registration response carries — the same fallback warpscout keeps.
+- `reserved` appears only in the mihomo entry: a wg-quick `.conf` has no key for WARP's three client-id bytes.
+- **usque is deliberately absent.** Its `config.json` describes a MASQUE device (an ECDSA private key, `endpoint_pub_key`, `id`, `access_token`), none of which a WireGuard `Identity` carries, so no honest usque config can be rendered from one; `ConfigFormat::parse` rejects `"usque"`.
+- **AmneziaWG is export-only.** `export --format awg` writes a valid AmneziaWG config, and the scanner does **not** probe with AmneziaWG obfuscation; the noise presets (§4) are the only on-wire masking the probe performs. There is no junk-parameter (`find-junk`) search.
+
+## 8. Output findings
+
+Per-endpoint finding (`WarpFinding`, implements `01-architecture.md` §4 `ModuleFinding`). The module declares its result columns with `fn columns(&self) -> &[ColumnSpec]` (arch §5); the CLI table and CSV render exactly those columns in declared order, and each finding's `to_row()` emits exactly those keys — there is no auxiliary map, and an inapplicable field is `CellValue::Null`. The keys are defined once and inherited by the table, CSV and JSON:
+
+| Key | Header | Value |
+| --- | --- | --- |
+| `endpoint` | Endpoint | `address:port`, one row per alive endpoint |
+| `rtt_ms` | RTT (ms) | handshake RTT from a type-2 response; null for a cookie finding |
+| `tun_rtt_ms` | Tunnel RTT (ms) | tier-2 mean in-tunnel RTT to `1.1.1.1`; null without tier 2 or when no echo answered |
+| `loss_pct` | Loss % | tier-2 share of the echo burst lost; null without tier 2 |
+| `status` | Status | `alive` / `cookie` / `torn-down` |
+| `colo` | Colo | tier-2 exit colo (IATA); null without tier 2 or when the trace fetch failed |
+| `exit_country` | Exit country | tier-2 exit country (ISO, `loc`); null likewise |
+| `node_location` | Node location | empty string with tier 2, null without: `/cdn-cgi/trace` has no location field, so the value is left empty rather than guessed |
+| `noise_preset` | Noise preset | `off` / `light` / `heavy` |
+
+**Pipeline in `finalize`** (`finding.rs`): `collect_findings` builds one `WarpFinding` per `Alive` outcome (`AliveKind::Type2Response` → `status "alive"`, `rank = rtt_us`; `AliveKind::Cookie` → `status "cookie"`, `rank = None`); `tunnel::validate` runs when `validate` is set (§9); `apply_limits` then applies, in order, the first-answer rule, the colo/country filters, the `max-rtt` bound and the `results` cut; `order_findings` sorts ranked findings by `(rank, index)` and lists unranked ones after.
+
+- **Ranking.** `sort_rank` is the stored rank, a `u64`. A type-2 finding ranks by handshake RTT (`rtt_us`); a `torn-down` finding is demoted by a flag bit, `rank | TORN_DOWN_BIT` where `TORN_DOWN_BIT = 1 << 32`, so every torn-down endpoint sorts after every healthy one regardless of RTT while its own RTT still orders the torn-down ones among themselves. A cookie finding returns `None`: unranked, listed after every ranked finding, never dropped (`01-architecture.md` §4).
+- **`results` counts only rows a user sees.** The top-N cut skips rows already filtered — by the first-answer rule or an RTT bound — so they do not spend a slot. Without this, one fast address's duplicates crowd the table: measured, 2 rows shown instead of 50. An unranked cookie finding never occupies a slot either.
+- **Colo/country filters mark, never drop.** `passes_filters` compares the finding's `colo` and `exit_country` case-insensitively against `node`, `country`, `exclude-node` and `exclude-country`. A finding with no colo (tier 2 off, or the trace fetch failed) passes an empty or absent filter and fails any non-empty include list.
+- **Drops are marked by `is_filtered()`, not by a status string.** The first-answer rule, the filters, the `max-rtt` bound and the top-N cut all set `filtered = true` and keep the finding; `status` carries only `alive` / `cookie` / `torn-down` and never encodes filtering.
+- **One finding per alive endpoint.** An address that answers on two ports yields two findings; `alive` counts endpoints, so `alive` equals the number of findings. A `Dead` outcome — including one cancelled mid-flight — produces no row: `probed` counts endpoints attempted, `dead = probed − alive` is never serialized, and `filtered ⊆ alive`. `totals.filtered` is the number of findings marked `is_filtered()` — the first-answer rule, the `max-rtt` bound and the top-N cut apply to ranked findings only, so an unranked cookie finding is counted there only when a colo/country filter marks it.
+- CSV header/row per arch §4 (headers come from `columns()` in declared order); JSON serializes the same row, so tier-2 fields are `null` when tier 2 is off.
+
+## 9. Tier 2: in-tunnel validation
+
+Handshake-alive ≠ usable on filtered networks (warpscout's core lesson; UMBRA v3.8: "a TCP connect was never proof of an endpoint"). Tier 2 runs inside `finalize`, after tier-1 ranking and before `apply_limits`, on the top `validate_count` ranked, unfiltered findings, at most `tunnel_concurrency` tunnels at once (`tunnel::validate`, `tunnel.rs`). It is **OFF by default** and enabled by `--validate`. It never fails the scan: an unloadable identity leaves the findings untouched, and every failure lands in a report field rather than an error.
+
+**No TUN driver and no elevation.** `boringtun::noise::Tunn` is a pure state machine, so one task owns a UDP socket, the `Tunn` and the IP demux (`TunnelTransport`, `socket_loop`); callers reach it over an mpsc channel (`Command::Send`, `Listen`, `ListenEcho`). There is no TUN interface to create or remove, no administrator rights, and no skip path — tier 2 runs everywhere, including the GUI.
+
+**Wire format, verified live.** WARP carries its client id in the three `reserved` bytes of WireGuard's little-endian u32 message type. boringtun already emits `[type, 0, 0, 0, …]`, so `add_reserved` overwrites bytes 1..4 **in place** and the packet keeps its length. Inserting the id after the type byte instead shifts every field, produces a 151-byte initiation, and the server silently drops it. Inbound datagrams have their reserved bytes **zeroed** (`strip_reserved`) — not stripped, which would shorten a fixed-size handshake reply below the length boringtun requires — before `decapsulate`, which checks that they are zero.
+
+**Bring-up.** `TunnelTransport::open` binds a UDP socket, spawns `socket_loop`, and completes a handshake under `timeout_per_probe`; an initiation that gets no response is retried once with `force_resend`, because the first is still "in progress" from boringtun's point of view and a plain call would return `Done` without writing anything.
+
+**Measurement** (`TunnelProbe::measure`, under a whole-pass cap of `MEASURE_CAP` = **40 s** — the echo burst takes about a second and the TLS exchange through a lossy tunnel costs a round trip per retransmission):
+
+1. **Echo burst:** `ECHO_BURST` = 10 ICMP echo requests to `1.1.1.1` (`ECHO_TARGET`) from `172.16.0.2` (`INNER_SRC`), fired `ECHO_GAP` = 100 ms apart and collected afterwards — each `ping` registers a listener keyed by sequence number and is awaited only after the burst, because a blocking wait per echo would cost the full `IO_WAIT` (3 s) for every lost echo. Replies are matched by sequence number (`route_ipv4`), so a late reply is never credited to a later echo. `tun_rtt_us` is the mean of the answered echoes; `loss_pct` is the lost share of the burst.
+2. **Teardown check:** `torn_down(results)` is true when the burst ends in ≥ 3 consecutive losses (`TEARDOWN_RUN`) — a DPI kill stops the flow outright, so the tail goes silent; losses before a late answer are a flaky tunnel, not a kill. A torn-down finding gets `status = "torn-down"` and `rank | TORN_DOWN_BIT`.
+3. **Meta fetch** (`meta.rs`, skipped when torn down): reads `GET https://speed.cloudflare.com/cdn-cgi/trace` over a hand-built in-tunnel TCP stack — `TunnelTcp` does the three-way handshake, in-order delivery with a reorder buffer and FIN — carrying rustls (`StreamOwned`, `http/1.1` ALPN, a plain browser `User-Agent` without which the endpoint answers 403). `speed.cloudflare.com` is resolved on the host (the tunnel carries packets, not DNS) and reached through the tunnel's own exit. **`/cdn-cgi/trace`, not `/meta`:** `speed.cloudflare.com/meta` now answers 403 to every client (verified from the host and not only through the tunnel), and `/cdn-cgi/trace` is the supported endpoint carrying the same `colo` and `loc`. `parse_trace` requires status 200 and reads `colo` and `loc`; it has no city or region, so `node_location` is left **empty** (`""`, rendered as an empty cell).
+
+`apply_report` folds the report into the finding; a report that failed (handshake failure, cancelled, timed out) leaves the tier-2 columns null.
+
+**Teardown.** `TunnelTransport`'s `Drop` aborts the one socket task, so teardown is immediate and cancellation-aware: the validate loop `select!`s the token against each probe and the tunnel task exits on `cancel.cancelled()`. There is no `teardown-timeout` log line because there is no interface to remove and nothing to time out.
+
+**Live tests.** Two `#[ignore]` tests hit Cloudflare and need a registered identity on disk: `live_handshake_against_engage_endpoint` (`probe.rs`, tier 1: `162.159.192.1:2408`, 3 s timeout, asserts only that the outcome `is_alive()`) and `live_tier2_against_engage_endpoint` (`tunnel.rs`, tier 2: the same endpoint, asserts a tunnel that comes up answers at least one echo). The endpoint flaps — a handshake timeout is a network result, not a test failure. Neither was run while this document was written. Note that the tier-1 test is weaker than the index rule deserves: a cookie reply is also `Alive`, so it does not by itself prove a type-2 response; `response_index_rule` is the hermetic test that pins the receiver-index check.
+
+## 10. Non-goals (module)
+
+- No MASQUE/TCP-443 fallback probes (research §4 flags this as needed where UDP is fully dropped). MASQUE is not a transport choice on the WireGuard identity, and **the `transport` option does not exist** — an option accepted and silently behaving as WireGuard would be a false claim in the UI. See the future-work note below.
+- No AmneziaWG junk-parameter search; AWG is export-only (§7).
+- No usque config format (§7).
+
+### 10.1 Future work: where MASQUE would start
+
+MASQUE needs an ECDSA P-256 key enrolled through a different registration API, its own address pools and ports, a CONNECT-IP client over QUIC, and a patched `h3` that accepts Cloudflare's `cf-connect-ip` protocol name and the deprecated `0x276` datagram setting. None of that ships. So the work is not rediscovered:
+
+- `h3` 0.0.8's `:protocol` pseudo-header is a closed enum (`src/ext.rs`): only `webtransport` and `connect-udp`, with `ProtocolInner` private and the values hard-coded in both `as_str` and `FromStr`. Cloudflare's `cf-connect-ip` cannot be sent through the published crate; it takes a vendored copy under a `[patch.crates-io]` entry with one `ConnectIp` variant added in that file.
+- `SettingId::H3_DATAGRAM = 0x33` is hard-coded in `is_supported()` (`src/proto/frame.rs`), and Cloudflare wants `0x276`: a second edit to the same vendored copy.
+- `quinn 0.11.12` is already in `Cargo.lock` through `reqwest` for other targets; `h3 0.0.8` and `h3-quinn 0.0.10` are the crates to add.
+- A vendored `h3` under a path dependency is held to the workspace's `-D warnings` gate where a registry crate is not, so its manifest needs a `[lints]` table allowing upstream's own lints.
+
+## 11. Tests
+
+Hermetic: `t1_lcg_full_period`, `t2_custom_cidr_rules`, `t2_order_range_before_budget`, `t3_default_plan_invariants`, `t3_discovery_dispatches_every_primary_port_before_any_extended_one`, `t3_pinned_plan_is_single_port`, `t3_port_pin_overrides_port_mode`, `t3_sweep_open_keeps_probing_after_an_answer`, `t3_full_default_rejected`, `t3_result_lane_bound`, `t6_registration_status_mapping`, `t6_registration_response_decodes_new_endpoint_shape`, `t9_wgcf_parse`, `t9_key_helpers`, `t9_dialog_confirm_command_matches_its_fields`, `t9_register_is_a_declared_action`, `t9_store_from_fields_rejects_bad_input` (`tests/warp_t.rs`); the in-crate `response_index_rule`, the `t8_*` finalize tests (`t8_rank_order`, `t8_filters_mark_not_drop`, `t8_torn_down_sorts_after_every_healthy_endpoint`, `t8_first_answer_keeps_one_port_per_address`, `t8_open_sweep_keeps_every_answering_port`, `t8_results_counts_only_rows_a_user_sees`, `t8_node_and_country_filters`, `t8_row_carries_tier_2_columns`), the `export.rs` and `meta.rs` tests, and the `tunnel.rs` framing/demux tests. Live (`#[ignore]`, §9): the two tests above.
