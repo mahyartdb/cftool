@@ -68,6 +68,26 @@ fn t2_custom_cidr_rules() {
     }
 }
 
+/// A custom CIDR is the exact target set. `sample-per-subnet` is documented
+/// per /24, so a range narrower than /24 must be scanned whole: with the
+/// default 8, a /28 used to keep only the first 8 in-range LCG hits and
+/// silently skip the other 8 addresses.
+#[cfg(feature = "mock")]
+#[test]
+fn t2_custom_cidr_narrower_than_24_is_scanned_whole() {
+    let o = opts(&[(
+        "cidr",
+        OptionValue::List(vec!["162.159.192.0/28".to_string()]),
+    )]);
+    let plan = build_plan(&o).expect("a /28 inside a WARP pool builds");
+    let addresses: HashSet<String> = plan.targets.iter().map(|t| t.addr.to_string()).collect();
+    let mut expected = HashSet::new();
+    for host in 0..16u8 {
+        expected.insert(format!("162.159.192.{host}"));
+    }
+    assert_eq!(addresses, expected, "every address of the /28 is probed");
+}
+
 #[test]
 fn t2_order_range_before_budget() {
     let o = opts(&[

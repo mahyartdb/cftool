@@ -128,7 +128,14 @@ fn parse_custom_cidrs(o: &WarpOptions) -> Result<Vec<Ipv4Net>, ScanError> {
 /// `sample_per_subnet` host bytes are kept. Prefixes wider than /24 iterate
 /// their /24 segments; narrower prefixes filter the single segment.
 fn sample_v4_cidr(net: &Ipv4Net, sample_per_subnet: usize, salt: u32) -> Vec<Ipv4Addr> {
-    let sample = sample_per_subnet.min(HOSTS_PER_24);
+    // `sample_per_subnet` is per /24; a narrower custom CIDR is the exact
+    // target set and is always walked whole.
+    let hosts = 1u32 << (32 - u32::from(net.prefix_len()));
+    let sample = if hosts < HOSTS_PER_24 as u32 {
+        HOSTS_PER_24
+    } else {
+        sample_per_subnet.min(HOSTS_PER_24)
+    };
     let prefix = net.prefix_len();
     let first_base = u32::from(net.network()) & !0xff;
     let bases: Vec<u32> = if prefix >= 24 {
