@@ -294,23 +294,15 @@ impl TunnelTransport {
         }
     }
 
-    /// Sends one IP packet into the tunnel.
-    pub async fn send_ip(&self, packet: Vec<u8>) -> Result<(), String> {
-        self.commands
-            .send(Command::Send(packet))
-            .await
-            .map_err(|_| "tunnel task stopped".to_string())
-    }
-
     /// Sends one echo and waits for its reply, returning the round-trip time.
-    pub async fn ping(&self, seq: u16, wait: Duration) -> Option<Duration> {
+    async fn ping(commands: &mpsc::Sender<Command>, seq: u16, wait: Duration) -> Option<Duration> {
         let (sender, receiver) = oneshot::channel();
-        self.commands
-            .send(Command::ListenEcho(seq, sender))
+        commands.send(Command::ListenEcho(seq, sender)).await.ok()?;
+        let sent = Instant::now();
+        commands
+            .send(Command::Send(icmp_echo_request(ECHO_ID, seq)))
             .await
             .ok()?;
-        let sent = Instant::now();
-        self.send_ip(icmp_echo_request(ECHO_ID, seq)).await.ok()?;
         match timeout(wait, receiver).await {
             Ok(Ok(())) => Some(sent.elapsed()),
             _ => None,
@@ -426,7 +418,15 @@ async fn socket_loop(
             continue;
         };
         match tunn.decapsulate(Some(endpoint.ip()), &response, &mut network_buffer) {
-            TunnResult::Done | TunnResult::WriteToNetwork(_) => {
+            // Only a type-2 response yields a network write: boringtun hands
+            // back the session-establishing keepalive here. A cookie reply
+            // returns `Done` and leaves no session, so `Done` is not a handshake.
+            TunnResult::WriteToNetwork(keepalive) => {
+                let framed = add_reserved(keepalive, reserved);
+                if socket.send(&framed).await.is_err() {
+                    let _ = ready.send(Err("cannot send the handshake keepalive".to_string()));
+                    return;
+                }
                 handshaken = true;
                 break;
             }
@@ -489,8 +489,10 @@ async fn socket_loop(
                         let framed = add_reserved(out, reserved);
                         if socket.send(&framed).await.is_err() { break; }
                         // decapsulate's contract: repeat with an empty datagram until Done.
-                        while matches!(tunn.decapsulate(None, &[], &mut network_buffer), TunnResult::WriteToNetwork(_)) {
-                            let framed = add_reserved(&network_buffer, reserved);
+                        while let TunnResult::WriteToNetwork(queued) =
+                            tunn.decapsulate(None, &[], &mut network_buffer)
+                        {
+                            let framed = add_reserved(queued, reserved);
                             if socket.send(&framed).await.is_err() { break; }
                         }
                     }
@@ -730,15 +732,23 @@ impl TunnelProbe {
 
         // Fire the burst on a fixed cadence and collect replies afterwards: a
         // blocking wait per echo would make a lossy tunnel cost the full timeout
-        // for every lost packet, and a torn-down tunnel loses every one.
+        // for every lost packet, and a torn-down tunnel loses every one. Each
+        // ping is spawned the moment it is created: an unpolled future sends
+        // nothing, so awaiting them only at the end fired the whole burst at once.
         let mut pending = Vec::with_capacity(usize::from(ECHO_BURST));
         for seq in 0..ECHO_BURST {
             if cancel.is_cancelled() {
                 report.failure = Some("cancelled".to_string());
                 return report;
             }
-            let echo = transport.ping(seq, IO_WAIT);
-            pending.push(Box::pin(echo));
+            let commands = transport.commands.clone();
+            let ping_cancel = cancel.clone();
+            pending.push(tokio::spawn(async move {
+                tokio::select! {
+                    _ = ping_cancel.cancelled() => None,
+                    rtt = TunnelTransport::ping(&commands, seq, IO_WAIT) => rtt,
+                }
+            }));
             tokio::select! {
                 _ = cancel.cancelled() => {
                     report.failure = Some("cancelled".to_string());
@@ -750,7 +760,7 @@ impl TunnelProbe {
         let mut results = Vec::with_capacity(pending.len());
         let mut rtts: Vec<Duration> = Vec::new();
         for echo in pending {
-            match echo.await {
+            match echo.await.unwrap_or(None) {
                 Some(rtt) => {
                     results.push(true);
                     rtts.push(rtt);
@@ -965,6 +975,170 @@ mod tests {
             report.tun_rtt_us.is_some(),
             "no echo answered through the tunnel: {report:#?}"
         );
+    }
+
+    /// A real responder on localhost: a type-2 response exists only when
+    /// boringtun produces one, and the responder's session is only established
+    /// once the client's confirming keepalive arrives.
+    #[tokio::test]
+    async fn handshake_sends_the_confirming_keepalive() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use rand_core_06::OsRng;
+
+        let client = StaticSecret::random_from_rng(OsRng);
+        let server = StaticSecret::random_from_rng(OsRng);
+        let client_public = PublicKey::from(&client);
+        let server_public = PublicKey::from(&server);
+        let responder = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind responder");
+        let endpoint: SocketAddr = responder.local_addr().expect("responder address");
+
+        let responder_task = tokio::spawn(async move {
+            let mut tunn = Tunn::new(server, client_public, None, None, 7, None);
+            let mut datagram = [0u8; 65_536];
+            let mut plain = [0u8; 65_536];
+            let (len, peer) = timeout(Duration::from_secs(5), responder.recv_from(&mut datagram))
+                .await
+                .expect("no initiation arrived")
+                .expect("responder recv");
+            responder.connect(peer).await.expect("connect back");
+            let wire = strip_reserved(&datagram[..len]).expect("framed initiation");
+            let TunnResult::WriteToNetwork(response) = tunn.decapsulate(None, &wire, &mut plain)
+            else {
+                panic!("responder did not answer the initiation");
+            };
+            responder
+                .send(&add_reserved(response, [0, 0, 0]))
+                .await
+                .expect("send response");
+
+            let len = timeout(Duration::from_secs(5), responder.recv(&mut datagram))
+                .await
+                .expect("no keepalive arrived: the client never confirmed the session")
+                .expect("responder recv");
+            let keepalive = strip_reserved(&datagram[..len]).expect("framed keepalive");
+            assert_eq!(keepalive[0], 4, "a transport-data packet, not a handshake");
+            match tunn.decapsulate(None, &keepalive, &mut plain) {
+                TunnResult::Done => {}
+                other => panic!("the keepalive must decrypt: {other:?}"),
+            }
+        });
+
+        let identity = Identity {
+            private_key: STANDARD.encode(client.to_bytes()),
+            peer_public_key: STANDARD.encode(server_public.as_bytes()),
+            endpoint: endpoint.to_string(),
+            reserved: [0, 0, 0],
+        };
+        let transport = TunnelTransport::open(
+            &identity,
+            endpoint,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("the handshake must complete");
+        responder_task.await.expect("responder task");
+        drop(transport);
+    }
+
+    /// The echo burst must spread over `ECHO_GAP` per echo: a burst that leaves
+    /// all at once is a different traffic shape from the one the DPI-kill
+    /// signature (a silent tail) was defined against.
+    #[tokio::test]
+    async fn echo_burst_is_spaced_by_the_gap() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use rand_core_06::OsRng;
+
+        let client = StaticSecret::random_from_rng(OsRng);
+        let server = StaticSecret::random_from_rng(OsRng);
+        let client_public = PublicKey::from(&client);
+        let server_public = PublicKey::from(&server);
+        let responder = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind responder");
+        let endpoint: SocketAddr = responder.local_addr().expect("responder address");
+
+        let responder_task = tokio::spawn(async move {
+            let mut first = [0u8; 65_536];
+            let (len, peer) = responder.recv_from(&mut first).await.expect("initiation");
+            responder.connect(peer).await.expect("connect back");
+            let mut tunn = Tunn::new(server, client_public, None, None, 7, None);
+            let mut plain = [0u8; 65_536];
+            let mut arrivals: Vec<Duration> = Vec::new();
+            let started = Instant::now();
+            let mut datagram = first[..len].to_vec();
+            loop {
+                let wire = strip_reserved(&datagram).expect("framed datagram");
+                match tunn.decapsulate(None, &wire, &mut plain) {
+                    TunnResult::WriteToNetwork(response) => {
+                        responder
+                            .send(&add_reserved(response, [0, 0, 0]))
+                            .await
+                            .expect("send response");
+                    }
+                    TunnResult::WriteToTunnelV4(echo, _) => {
+                        let (_, seq) = parse_echo_request_seq(echo).expect("an echo request");
+                        let TunnResult::WriteToNetwork(framed) =
+                            tunn.encapsulate(&echo_reply(seq), &mut plain)
+                        else {
+                            panic!("the echo reply must encapsulate");
+                        };
+                        responder
+                            .send(&add_reserved(framed, [0, 0, 0]))
+                            .await
+                            .expect("send echo reply");
+                        arrivals.push(started.elapsed());
+                        if arrivals.len() == usize::from(ECHO_BURST) {
+                            return arrivals;
+                        }
+                    }
+                    TunnResult::Done => {}
+                    other => panic!("unexpected decapsulate result: {other:?}"),
+                }
+                datagram = vec![0u8; 65_536];
+                let len = timeout(Duration::from_secs(5), responder.recv(&mut datagram))
+                    .await
+                    .expect("the burst stalled")
+                    .expect("responder recv");
+                datagram.truncate(len);
+            }
+        });
+
+        let identity = Identity {
+            private_key: STANDARD.encode(client.to_bytes()),
+            peer_public_key: STANDARD.encode(server_public.as_bytes()),
+            endpoint: endpoint.to_string(),
+            reserved: [0, 0, 0],
+        };
+        let probe = TunnelProbe::new(&identity, endpoint, Duration::from_secs(5));
+        let report = probe.measure_inner(&CancellationToken::new()).await;
+
+        let arrivals = responder_task.await.expect("responder task");
+        let spread = *arrivals.last().expect("arrivals") - *arrivals.first().expect("arrivals");
+        let floor = ECHO_GAP * u32::from(ECHO_BURST - 1) - ECHO_GAP / 2;
+        assert!(
+            spread >= floor,
+            "the burst left within {spread:?}, expected at least {floor:?}; report: {report:#?}"
+        );
+        assert_eq!(
+            report.loss_pct, 0.0,
+            "every answered echo counts: {report:#?}"
+        );
+    }
+
+    /// The sequence number of an ICMP echo request carried by `packet`.
+    fn parse_echo_request_seq(packet: &[u8]) -> Option<(u16, u16)> {
+        let (_, protocol, payload) = parse_ipv4(packet)?;
+        (protocol == IPV4_PROTO_ICMP && payload[0] == ICMP_ECHO_REQUEST).then(|| {
+            (
+                u16::from_be_bytes([payload[4], payload[5]]),
+                u16::from_be_bytes([payload[6], payload[7]]),
+            )
+        })
     }
 
     #[tokio::test]
