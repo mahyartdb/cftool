@@ -343,16 +343,27 @@ async fn start_scan(
     let module = module(&module_id);
 
     // One scan at a time: a second start is refused before any socket opens.
+    // The token is stored under the same lock as the check, so two starts
+    // racing through `plan()` cannot both pass — the loser would otherwise
+    // overwrite the winner's token and leave its Cancel button dead.
+    let cancel = CancellationToken::new();
     {
-        let guard = scan.lock().await;
+        let mut guard = scan.lock().await;
         if let Some(current) = &guard.cancel
             && !current.is_cancelled()
         {
             return Err("a scan is already running".into());
         }
+        guard.cancel = Some(cancel.clone());
     }
 
-    let plan: TargetPlan = module.plan(&options).map_err(|e| e.to_string())?;
+    let plan: TargetPlan = match module.plan(&options) {
+        Ok(plan) => plan,
+        Err(e) => {
+            scan.lock().await.cancel = None;
+            return Err(e.to_string());
+        }
+    };
     let total = plan.plan_endpoints;
 
     let timeout = match options.get("scan-timeout") {
@@ -365,21 +376,20 @@ async fn start_scan(
         _ if module_id == "warp" => 512,
         _ => 200,
     };
-    let runner = ProbeRunner::new(
+    let runner = match ProbeRunner::new(
         ProbeRunnerConfig {
             concurrency,
             total_budget: Duration::from_secs(timeout),
         },
         options.clone(),
         Arc::clone(&module),
-    )
-    .map_err(|e| e.to_string())?;
-
-    let cancel = CancellationToken::new();
-    {
-        let mut guard = scan.lock().await;
-        guard.cancel = Some(cancel.clone());
-    }
+    ) {
+        Ok(runner) => runner,
+        Err(e) => {
+            scan.lock().await.cancel = None;
+            return Err(e.to_string());
+        }
+    };
 
     let (progress_tx, progress_rx) = watch::channel(ProgressSnapshot::default());
     let (results_tx, mut results_rx) = tokio::sync::mpsc::channel(RESULT_LANE_CAPACITY);
@@ -415,11 +425,7 @@ async fn start_scan(
 
     let started = std::time::Instant::now();
     let result = runner.run(plan, source, events, cancel).await;
-
-    {
-        let mut guard = scan.lock().await;
-        guard.cancel = None;
-    }
+    scan.lock().await.cancel = None;
 
     let done = match result {
         Ok(summary) => {
