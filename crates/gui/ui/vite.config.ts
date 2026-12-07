@@ -9,7 +9,7 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig({
   plugins: [tailwindcss(), svelte()],
   resolve: {
-    alias: { $lib: path.resolve("./src/lib") },
+    alias: { $lib: path.resolve("./src/lib"), $dev: path.resolve("./src/dev") },
   },
   // Tauri loads the frontend from the binary in production; relative paths
   // keep it working wherever the app is installed.
