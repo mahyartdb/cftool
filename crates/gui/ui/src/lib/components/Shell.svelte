@@ -29,11 +29,21 @@
     }
     await runCommand(module.id, action.target);
   }
+
+  const counts = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+
+  /** Whole seconds as `21m 24s`; the raw `1284.0s` never rolls up. */
+  function duration(ms: number): string {
+    const s = Math.round(ms / 1000);
+    if (s < 60) return `${(ms / 1000).toFixed(1)}s`;
+    const m = Math.floor(s / 60);
+    return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
+  }
 </script>
 
 <div class="bg-background text-foreground flex h-screen w-screen overflow-hidden">
   <!-- Sidebar: modules + identity -->
-  <aside class="bg-sidebar text-sidebar-foreground flex w-60 shrink-0 flex-col border-r">
+  <aside class="bg-sidebar text-sidebar-foreground flex w-52 shrink-0 flex-col border-r">
     <div class="px-4 pt-5 pb-3">
       <div class="flex items-center gap-2">
         <span class="inline-block size-2.5 rounded-full bg-orange-500"></span>
@@ -77,8 +87,11 @@
   <!-- Main -->
   <main class="flex min-w-0 flex-1 flex-col">
     <header class="flex items-center justify-between gap-4 border-b px-6 py-3">
-      <div class="min-w-0 flex items-baseline gap-3">
-        <h1 class="truncate text-base font-semibold">{module?.name}</h1>
+      <!-- The title names the active module, so it never truncates; the
+           description is secondary and yields first. At 200% zoom the title
+           clamps to two lines rather than growing the header without bound. -->
+      <div class="flex min-w-0 flex-col">
+        <h1 class="line-clamp-2 text-base font-semibold leading-tight">{module?.name}</h1>
         <p class="text-muted-foreground truncate text-xs">{module?.description}</p>
       </div>
       <div class="flex shrink-0 items-center gap-2">
@@ -109,27 +122,28 @@
     </header>
 
     {#if Option.isSome(app.notice)}
-      <div class="border-b px-6 py-2 text-sm" role="status">
-        <span class="text-muted-foreground">{app.notice.value}</span>
-        <button class="text-muted-foreground hover:text-foreground ml-2 text-xs underline" onclick={() => dismissNotice()}>
-          Dismiss
-        </button>
+      <!-- A backend error can run to hundreds of characters; it clamps so the
+           results keep their height, and the full text stays in the title. -->
+      <div class="flex items-start gap-3 border-b px-6 py-2 text-sm" role="status">
+        <span class="text-muted-foreground line-clamp-2 min-w-0" title={app.notice.value}>{app.notice.value}</span>
+        <Button variant="ghost" size="xs" class="shrink-0" onclick={() => dismissNotice()}>Dismiss</Button>
       </div>
     {/if}
 
     <!-- Two scroll owners, one each: the form scrolls its own region; the
-         results region fills the rest and scrolls its table. The table is
-         then reachable at any window height and any module's field count. -->
+         results region scrolls its table. Both flex, but results keep a floor
+         of two rows plus the header, so a short window (or 200% zoom) shrinks
+         the form, which scrolls, before it hides a result. -->
     <div class="flex min-h-0 flex-1 flex-col gap-4 px-6 py-4">
-      <div class="flex flex-none flex-col gap-4">
+      <div class="flex min-h-0 flex-1 flex-col gap-4">
         {#if module}
-          <div class="max-h-[45vh] overflow-y-auto pr-1">
+          <div class="max-h-[min(45vh,20rem)] min-h-0 shrink overflow-y-auto pr-1">
             <OptionsForm {module} {app} running={!!running} />
           </div>
         {/if}
 
         <!-- Scan bar -->
-        <div class="flex items-center gap-3">
+        <div class="flex shrink-0 items-center gap-3">
           {#if running}
             <Button size="sm" variant="secondary" onclick={() => void cancelScan()}>Cancel</Button>
             <progress
@@ -139,14 +153,14 @@
               aria-label="Scan progress"
             ></progress>
             <span class="text-muted-foreground text-sm tabular-nums" role="status">
-              {running.completed} / {running.total} probed · {running.alive} alive
+              {counts.format(running.completed)} / {counts.format(running.total)} probed · {counts.format(running.alive)} alive
             </span>
           {:else}
             <Button size="sm" onclick={() => void startScan()}>Start scan</Button>
             {#if done}
               <span class="text-muted-foreground text-sm tabular-nums" role="status">
-                Done in {(done.wall_ms / 1000).toFixed(1)}s · {done.probed} probed ·
-                {done.alive} alive · {done.filtered} filtered
+                Done in {duration(done.wall_ms)} · {counts.format(done.probed)} probed ·
+                {counts.format(done.alive)} alive · {counts.format(done.filtered)} filtered
                 {#if done.cancelled}· cancelled{/if}
               </span>
             {:else if failed}
@@ -157,7 +171,7 @@
       </div>
 
       {#if module}
-        <div class="flex min-h-0 flex-1 flex-col">
+        <div class="flex min-h-48 flex-1 flex-col">
           <ResultsTable {module} {app} />
         </div>
       {/if}

@@ -21,10 +21,17 @@
   const filteredCount = $derived(app.rows.filter((r) => r.filtered).length);
   const numeric = new Set(["rtt_ms", "tun_rtt_ms", "loss_pct", "attempts", "port", "speed_mb_per_s"]);
 
+  /** The one column that can run long; it sticks and yields width. */
+  const isAddress = (key: string) => key === "endpoint" || key === "ip";
+
+  const fmt = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
+
   function cell(row: Row, key: string): string {
     const c = row.cells.find((x) => x.key === key);
-    if (!c || c.value === null) return "—";
-    if (typeof c.value === "number") return Number.isInteger(c.value) ? String(c.value) : c.value.toFixed(3).replace(/\.?0+$/, "");
+    // An empty string is a missing value too: the WARP meta fetch sets
+    // node_location to "" once it lands, while an unvalidated row sends null.
+    if (!c || c.value === null || c.value === "") return "—";
+    if (typeof c.value === "number") return fmt.format(c.value);
     return String(c.value);
   }
 
@@ -88,7 +95,10 @@
       <Table.Header>
         <Table.Row>
           {#each module.columns as col (col.key)}
-            <Table.Head scope="col" class="max-w-28 whitespace-normal normal-case tracking-normal {numeric.has(col.key) ? 'text-right' : ''}">{col.header}</Table.Head>
+            <Table.Head
+              scope="col"
+              class="{numeric.has(col.key) ? 'text-right' : ''} {col.header.length > 8 ? 'max-w-28 whitespace-normal normal-case tracking-normal' : ''} {isAddress(col.key) ? 'left-0 z-30' : ''}"
+            >{col.header}</Table.Head>
           {/each}
         </Table.Row>
       </Table.Header>
@@ -105,9 +115,16 @@
           </Table.Row>
         {:else}
           {#each rows as row, i (i)}
-            <Table.Row>
+            <!-- The address cell is sticky and must stay opaque, including on
+                 hover, so the row carries `group` and the cell paints solid
+                 backgrounds itself instead of inheriting the row's translucent
+                 hover tint. -->
+            <Table.Row class="group bg-background">
               {#each module.columns as col (col.key)}
-                <Table.Cell class={numeric.has(col.key) ? "text-right tabular-nums" : "font-mono text-xs"}>
+                <Table.Cell
+                  class="{numeric.has(col.key) ? 'text-right tabular-nums' : 'font-mono text-xs'}
+                    {isAddress(col.key) ? 'sticky left-0 z-20 border-r bg-background group-hover:bg-[color-mix(in_oklch,var(--muted)_50%,var(--background))]' : ''}"
+                >
                   {#if col.key === "status"}
                     <Badge variant={statusVariant(row)} class="font-sans">
                       {#if cell(row, col.key) === "torn-down"}
@@ -116,37 +133,41 @@
                       {cell(row, col.key)}
                     </Badge>
                   {:else if col.key === "endpoint" || col.key === "ip"}
-                    <span class="inline-flex items-center gap-1">
-                      {cell(row, col.key)}
-                      <button
-                        type="button"
-                        class="text-muted-foreground hover:text-foreground focus-visible:ring-ring inline-flex size-6 items-center justify-center rounded focus-visible:ring-2"
-                        aria-label="Copy {cell(row, col.key)} to clipboard"
-                        title="Copy"
-                        onclick={() => copyEndpoint(cell(row, col.key))}
-                      >
-                        {#if copied === cell(row, col.key)}
-                          <CheckIcon class="size-3" aria-hidden="true" />
-                          <span class="sr-only" role="status">Copied</span>
-                        {:else}
-                          <CopyIcon class="size-3" aria-hidden="true" />
-                        {/if}
-                      </button>
-                      {#if canExport}
+                    <span class="flex min-w-0 max-w-full items-center gap-1">
+                      <span class="min-w-0">{cell(row, col.key)}</span>
+                      <span class="flex shrink-0 items-center">
                         <button
                           type="button"
-                          class="text-muted-foreground hover:text-foreground focus-visible:ring-ring inline-flex size-6 items-center justify-center rounded focus-visible:ring-2 disabled:opacity-50"
-                          aria-label="Export a client config for {cell(row, col.key)}"
-                          title="Export config"
-                          disabled={exporting !== null}
-                          onclick={() => (exporting = cell(row, col.key))}
+                          class="text-muted-foreground hover:text-foreground focus-visible:ring-ring inline-flex size-6 items-center justify-center rounded focus-visible:ring-2"
+                          aria-label="Copy {cell(row, col.key)} to clipboard"
+                          title="Copy"
+                          onclick={() => copyEndpoint(cell(row, col.key))}
                         >
-                          <FileDownIcon class="size-3" aria-hidden="true" />
+                          {#if copied === cell(row, col.key)}
+                            <CheckIcon class="size-3" aria-hidden="true" />
+                            <span class="sr-only" role="status">Copied</span>
+                          {:else}
+                            <CopyIcon class="size-3" aria-hidden="true" />
+                          {/if}
                         </button>
-                      {/if}
+                        {#if canExport}
+                          <button
+                            type="button"
+                            class="text-muted-foreground hover:text-foreground focus-visible:ring-ring inline-flex size-6 items-center justify-center rounded focus-visible:ring-2 disabled:opacity-50"
+                            aria-label="Export a client config for {cell(row, col.key)}"
+                            title="Export config"
+                            disabled={exporting !== null}
+                            onclick={() => (exporting = cell(row, col.key))}
+                          >
+                            <FileDownIcon class="size-3" aria-hidden="true" />
+                          </button>
+                        {/if}
+                      </span>
                     </span>
                   {:else if col.key === "noise_preset"}
                     <span class="text-muted-foreground font-sans text-xs">{cell(row, col.key)}</span>
+                  {:else if col.key === "truncated"}
+                    {cell(row, col.key) === "true" ? "Yes" : "—"}
                   {:else}
                     {cell(row, col.key)}
                   {/if}
