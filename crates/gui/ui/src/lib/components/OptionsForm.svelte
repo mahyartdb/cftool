@@ -27,7 +27,10 @@
     if (value === "") return editOption(module.id, option.key, undefined);
     if (option.kind === "number") {
       const n = Number(value);
-      if (Number.isNaN(n)) return;
+      // `Number("1.")` is 1, so committing it would re-render the field as "1"
+      // and swallow the dot; a fractional value could never be typed. A number
+      // still being typed keeps its trailing dot until the next digit lands.
+      if (Number.isNaN(n) || value.endsWith(".")) return;
       return editOption(module.id, option.key, n);
     }
     if (option.kind === "list") {
